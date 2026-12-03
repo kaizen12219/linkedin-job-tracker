@@ -21,23 +21,45 @@
     alarms = chrome.alarms, extensionId = chrome.runtime.id, sheetClient, bannedCompanies,
     nativeMessaging = chrome.runtime.sendNativeMessage?.bind(chrome.runtime),
     onSaved = async () => {}, onOutcome = async () => {}, onProfileSelected = async () => {}, onNotSaved = async () => {} } = {}) {
-    let tail = Promise.resolve();
+    let tail = Promise.resolve(), stateTail = Promise.resolve(), settingsTail = Promise.resolve();
+    let processingPending = 0, polling = null, clearing = false, clearOperation = null;
+    const snapshots = new WeakMap();
     let recovery = null;
+    let signIn = null;
     let recoveryGeneration = 0;
     let recoveryDestination = null;
     let recoveryClientAvailable = false;
     const serial = (operation) => {
-      const result = tail.then(operation, operation);
+      processingPending++;
+      const result = tail.then(operation, operation).finally(() => { processingPending--; });
       tail = result.catch(() => {});
       return result;
     };
-    async function read() {
+    const stateSerial = operation => {
+      const result = stateTail.then(operation, operation);
+      stateTail = result.catch(() => {}); return result;
+    };
+    const settingsSerial = operation => {
+      const result = settingsTail.then(operation, operation);
+      settingsTail = result.catch(() => {}); return result;
+    };
+    const cancelled = () => Object.assign(new Error("The research queue was cleared before this request could continue."), { code: "RESEARCH_QUEUE_CANCELLED" });
+    async function storedRecords() {
       const records = (await storage.get(STORAGE_KEY))[STORAGE_KEY];
       if (records === undefined) return [];
       if (!Array.isArray(records)) throw new Error("The saved research requests could not be read.");
       return records;
     }
-    async function write(records) {
+    function read() {
+      const generation = recoveryGeneration;
+      return stateSerial(async () => {
+        const records = await storedRecords();
+        if (generation !== recoveryGeneration) throw cancelled();
+        snapshots.set(records, { generation, ids: new Set(records.map(record => record.requestId)) });
+        return records;
+      });
+    }
+    async function persist(records) {
       await storage.set({ [STORAGE_KEY]: records });
       if (records.some((record) => !record.terminal || record.saveClaim)) await alarms.create(ALARM, { periodInMinutes: 0.5 });
       // A worker may be repaired after the final active request has failed.
@@ -47,14 +69,33 @@
         await alarms.create(ALARM, { periodInMinutes: RECOVERY_PROBE_INTERVAL / 60_000 });
       else await alarms.clear(ALARM);
     }
-    async function clientKey() {
-      let value = (await storage.get(CLIENT_KEY))[CLIENT_KEY];
-      if (!/^[a-f0-9]{64}$/u.test(value || "")) {
-        value = [...cryptoImpl.getRandomValues(new Uint8Array(32))].map((byte) => byte.toString(16).padStart(2, "0")).join("");
-        await storage.set({ [CLIENT_KEY]: value });
-      }
-      recoveryClientAvailable = true;
-      return value;
+    function write(records) {
+      return stateSerial(async () => {
+        const snapshot = snapshots.get(records);
+        if (!snapshot || snapshot.generation !== recoveryGeneration) throw cancelled();
+        const current = await storedRecords(), currentIds = new Set(current.map(record => record.requestId));
+        if (snapshot.generation !== recoveryGeneration) throw cancelled();
+        // Processing may await network or a native save while admission adds
+        // jobs. Merge those new UUIDs and respect history removed meanwhile.
+        const next = records.filter(record => !snapshot.ids.has(record.requestId) || currentIds.has(record.requestId));
+        const nextIds = new Set(next.map(record => record.requestId));
+        next.push(...current.filter(record => !snapshot.ids.has(record.requestId) && !nextIds.has(record.requestId)));
+        await persist(next);
+        if (snapshot.generation !== recoveryGeneration) throw cancelled();
+        records.splice(0, records.length, ...next);
+        snapshots.set(records, { generation: recoveryGeneration, ids: new Set(next.map(record => record.requestId)) });
+      });
+    }
+    function clientKey() {
+      return stateSerial(async () => {
+        let value = (await storage.get(CLIENT_KEY))[CLIENT_KEY];
+        if (!/^[a-f0-9]{64}$/u.test(value || "")) {
+          value = [...cryptoImpl.getRandomValues(new Uint8Array(32))].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+          await storage.set({ [CLIENT_KEY]: value });
+        }
+        recoveryClientAvailable = true;
+        return value;
+      });
     }
     function recoveryEligible(record, destination, now = Date.now()) {
       return typeof destination === "string" && record.sheetUrl === destination && record.terminal === true && record.state === "failed" &&
@@ -132,8 +173,9 @@
       try {
         result = await sheetClient.saveJob(job, { profile: record.profile, requestId: record.requestId,
           ...(gated ? { sheetUrl: record.sheetUrl,
-            ...(Date.now() - Date.parse(response.completedAt) >= 60 * 60 * 1000 ? { replayOnly: true } : {}) } : {}) });
+            ...(record.profileContextChanged || Date.now() - Date.parse(response.completedAt) >= 60 * 60 * 1000 ? { replayOnly: true } : {}) } : {}) });
       } catch (error) {
+        if (record.profileContextChanged && error.code === "RESEARCH_RESULT_EXPIRED") error = Object.assign(new Error("The enabled registered profiles changed after research. Retry this capture using their current facts."), { code: "PROFILE_CONTEXT_CHANGED" });
         if (gated) {
           // The filesystem promise has settled, including close/abort. Only
           // this phase may release a claim, even after a worker restart.
@@ -176,9 +218,21 @@
       return { selectedModel: typeof values[MODEL_KEY] === "string" ? values[MODEL_KEY] : "",
         selectedReasoningEffort: typeof values[EFFORT_KEY] === "string" ? values[EFFORT_KEY] : "" };
     }
+    async function workerIsReady() {
+      try {
+        const response = await fetchImpl("http://127.0.0.1:8787/", {
+          method: "GET", redirect: "error", cache: "no-store", signal: AbortSignal.timeout(2000)
+        });
+        const service = await response.json();
+        return response.ok && service?.name === "resume-template-gated-builder" &&
+          Array.isArray(service.tools) && service.tools.includes("complete_job_capture");
+      } catch { return false; }
+    }
     function startWorker() {
       if (recovery) return recovery;
       recovery = (async () => {
+        // A working service does not depend on the optional native starter.
+        if (await workerIsReady()) return { status: "ready", alreadyRunning: true };
         const missing = () => Object.assign(new Error("The recovery helper is not installed. Run scripts/install-research-helper.cmd once from your extension folder, then reconnect."), { code: "RESEARCH_HELPER_MISSING" });
         if (typeof nativeMessaging !== "function") throw missing();
         let result;
@@ -188,22 +242,31 @@
             Object.assign(new Error("Research has not finished starting. Wait a moment, then reconnect again."), { code: "RESEARCH_START_TIMEOUT" })), { once: true }));
           result = await Promise.race([nativeMessaging(RECOVERY_HOST, { action: "start" }), expired]);
         } catch (error) {
-          if (error.code === "RESEARCH_START_TIMEOUT") throw error;
-          if (/not found|not installed|specified native messaging host/u.test(String(error.message).toLowerCase())) throw missing();
-          throw Object.assign(new Error("Research recovery could not connect. Reload the extension and try again."), { code: "RESEARCH_HELPER_FAILED" });
+          // Native messaging can disconnect after the child has started. Check
+          // the actual service before reporting a launch failure or retrying.
+          if (await workerIsReady()) return { status: "ready", alreadyRunning: true };
+          if (error?.code === "RESEARCH_START_TIMEOUT") throw error;
+          if (/not found|not installed|specified native messaging host/u.test(String(error?.message).toLowerCase())) throw missing();
+          throw Object.assign(new Error("The research starter could not run. Run scripts/install-research-helper.cmd from your extension folder to repair it, then click Sign in with ChatGPT again."), { code: "RESEARCH_HELPER_FAILED" });
         }
-        if (result?.ok !== true || result.status !== "ready") throw Object.assign(new Error(result?.error?.message || "Research could not start. Try reconnecting again."),
-          { code: result?.error?.code || "RESEARCH_START_FAILED" });
-        void poll().catch(() => {});
+        if (result?.ok !== true || result.status !== "ready") {
+          if (await workerIsReady()) return { status: "ready", alreadyRunning: true };
+          throw Object.assign(new Error(result?.error?.message || "Research could not start. Try reconnecting again."),
+            { code: result?.error?.code || "RESEARCH_START_FAILED" });
+        }
         return { status: "ready", alreadyRunning: result.alreadyRunning === true };
-      })().finally(() => { recovery = null; });
+      })().then(result => {
+        void poll().catch(() => {});
+        return result;
+      }).finally(() => { recovery = null; });
       return recovery;
     }
     async function getModels() {
       let catalog;
       try { catalog = await request("/models"); }
       catch (error) {
-        if (error.retryableResearch) error.message = "Research is offline. Click Start / reconnect research to start it and load the AI models.";
+        if (error.retryableResearch) error.message = "Research is offline. Click Sign in with ChatGPT to reconnect and load your models, or use Start / reconnect research.";
+        else if (error.status === 401) error.message = "Sign in with ChatGPT below to load the research models.";
         throw error;
       }
       if (!catalog || !Array.isArray(catalog.models) || typeof catalog.defaultModel !== "string" ||
@@ -219,8 +282,53 @@
         ...(typeof catalog.defaultReasoningEffort === "string" ? { defaultReasoningEffort: catalog.defaultReasoningEffort } : {}),
         ...await selectedSettings() };
     }
+    async function authRequest(route, body) {
+      let value;
+      try { value = await request(route, body); }
+      catch (error) {
+        if (error.status === 404) throw Object.assign(new Error("The research worker needs the sign-in update. Reconnect after updating the worker."), { code: "RESEARCH_AUTH_UPDATE_REQUIRED" });
+        if (error.retryableResearch) error.message = "Research is offline. Click Sign in with ChatGPT to reconnect and sign in.";
+        else error.message = error.status === 409 ? "A sign-in is already open in another browser profile. Finish it there, then refresh models."
+          : "Sign-in could not connect. Try again, or reconnect research first.";
+        throw error;
+      }
+      if (!value || !["signed_in", "signed_out", "pending", "failed"].includes(value.state)) {
+        throw Object.assign(new Error("The research sign-in status could not be read. Try again."), { code: "RESEARCH_AUTH_INVALID" });
+      }
+      return value;
+    }
+    function publicAuthState(value) {
+      return { state: value.state,
+        ...(value.state === "pending" && typeof value.expiresAt === "string" ? { expiresAt: value.expiresAt } : {}),
+        ...(value.state === "failed" ? { error: "Sign-in did not complete. Try again." } : {}) };
+    }
+    async function getAuth() { return publicAuthState(await authRequest("/auth")); }
+    function startSignIn() {
+      if (signIn) return signIn;
+      signIn = (async () => {
+        let value;
+        try { value = await authRequest("/auth/login", {}); }
+        catch (error) {
+          if (!error.retryableResearch) throw error;
+          // Only the explicit sign-in action starts a stopped worker. Ordinary
+          // status/catalog reads stay read-only, and recovery is bounded once.
+          await startWorker();
+          value = await authRequest("/auth/login", {});
+        }
+        if (value.state === "signed_in") return { state: "signed_in" };
+        if (value.state === "failed") return publicAuthState(value);
+        let url;
+        try { url = new URL(value.authUrl); } catch { /* Reject an absent or malformed login URL below. */ }
+        if (value.state !== "pending" || !url || url.protocol !== "https:" ||
+          !["auth.openai.com", "chatgpt.com"].includes(url.hostname) || url.username || url.password || url.port || url.hash) {
+          throw Object.assign(new Error("The research worker returned an invalid sign-in page. Reconnect research and try again."), { code: "RESEARCH_AUTH_URL_INVALID" });
+        }
+        return { ...publicAuthState(value), authUrl: url.href };
+      })().finally(() => { signIn = null; });
+      return signIn;
+    }
     function setModel(model) {
-      return serial(async () => {
+      return settingsSerial(async () => {
         if (typeof model !== "string" || model.length > 200) {
           throw Object.assign(new Error("Choose an AI model from the signed-in session's list."), { code: "RESEARCH_MODEL_INVALID" });
         }
@@ -238,7 +346,7 @@
       });
     }
     function setReasoningEffort(reasoningEffort) {
-      return serial(async () => {
+      return settingsSerial(async () => {
         if (typeof reasoningEffort !== "string" || reasoningEffort.length > 100) {
           throw Object.assign(new Error("Choose a reasoning level from the selected model's list."), { code: "RESEARCH_EFFORT_INVALID" });
         }
@@ -257,7 +365,9 @@
     }
     function submission(record) {
       return { requestId: record.requestId, job: publicJob(record.job), ...(record.model ? { model: record.model } : {}),
-        ...(record.reasoningEffort ? { reasoningEffort: record.reasoningEffort } : {}) };
+        ...(record.reasoningEffort ? { reasoningEffort: record.reasoningEffort } : {}),
+        ...(record.profileRouting?.version === 2 && record.profileRouting.region === "us"
+          ? { profileSelectionContext: JobProfileRouting.validateContext(record.profileRouting) } : {}) };
     }
     function freezeAcceptedSettings(record, response) {
       if (!record.model && typeof response?.model === "string" && response.model) record.model = response.model;
@@ -288,37 +398,44 @@
         return { stage: "verification", reason: "Research findings do not match the captured company and role.", code: "RESEARCH_IDENTITY_MISMATCH" };
       }
       if (!JobCapturePolicy.verifiedRole(record.job, response.result)) return { stage: "role-verification", reason: "Skipped: software engineering role not confirmed.", code: "ROLE_EVIDENCE_INVALID" };
-      if (JobCapturePolicy.remoteSkipReason(record.job) || (JobCapturePolicy.needsRemoteCheck(record.job) &&
-        (response.result?.fullyRemote !== true || JobCapturePolicy.text(response.result?.remoteEvidence).length < 8 ||
-          !JobCapturePolicy.hasFullyRemoteOffer(response.result?.remoteEvidence) ||
-          !JobCapturePolicy.key(record.job.description).includes(JobCapturePolicy.key(response.result?.remoteEvidence))))) {
+      if (!JobCapturePolicy.verifiedRemote(record.job, response.result)) {
         return { stage: "remote-verification", reason: "Skipped: fully remote work not confirmed.", code: "REMOTE_EVIDENCE_INVALID" };
       }
       return { stage: "application-verification", reason: "Skipped: no verified apply link or email.", code: "APPLICATION_EVIDENCE_INVALID" };
     }
     async function start(job, { profile = "", tabId = null } = {}) {
-      return serial(async () => {
-        const roleSkipReason = JobCapturePolicy.roleSkipReason(job);
-        if (roleSkipReason) return { status: "skipped", reason: roleSkipReason };
-        const state = await sheetClient.getStatus();
+      const roleSkipReason = JobCapturePolicy.roleSkipReason(job);
+      if (roleSkipReason) return { status: "skipped", reason: roleSkipReason };
+      const generation = recoveryGeneration;
+      if (clearing) throw cancelled();
+      // Freeze the pair in preference-call order, before filesystem preflight
+      // yields and a later UI change can replace the capture's choices.
+      const settings = await settingsSerial(selectedSettings);
+      const state = await sheetClient.getStatus();
+      const region = JobProfileRouting.jobRegion(job);
+      if (!state.configured) throw new Error("Choose your ApplicantAlly data folder before researching jobs.");
+      if (JobCapturePolicy.sourceSite(job.sourceUrl) === "jobright" &&
+        (region !== "us" || job.selectedRegionSource !== "search-control"))
+        throw new Error("Select United States in Jobright's search country filter, then reopen the job before saving.");
+      const capturedJob = { ...job, ...(region ? { selectedRegion: region, profileRoutingVersion: JobProfileRouting.VERSION } : {}),
+        ...(JobCapturePolicy.sourceSite(job.sourceUrl) === "jobright"
+          ? { isEasyApply: job.isEasyApply !== false || !JobCapturePolicy.publicUrl(job.applyUrl) } : {}) };
+      const profileContext = region === "us" ? JobProfileRouting.validateContext({ version: JobProfileRouting.VERSION,
+        policy: JobProfileRouting.POLICY, asOf: new Date().toISOString().slice(0, 10),
+        ...(typeof sheetClient.getProfileCandidates === "function" ? await sheetClient.getProfileCandidates()
+          : (() => { throw Object.assign(new Error("The registered profile facts are unavailable. Update the tracker and reconnect ApplicantAlly’s folder."), { code: "PROFILE_CONTEXT_UNAVAILABLE" }); })()) }) : null;
+      const routing = region ? JobProfileRouting.snapshot(capturedJob, await sheetClient.getOptions({ refresh: true }), profileContext) : null;
+      const selection = routing && region !== "us" ? JobProfileRouting.choose(capturedJob, routing) : null;
+      const admitted = await stateSerial(async () => {
+        if (clearing || generation !== recoveryGeneration) throw cancelled();
         recoveryDestination = state.configured ? state.sheetUrl : null;
-        if (!state.configured) throw new Error("Choose your ApplicantAlly data folder before researching jobs.");
-        const region = JobProfileRouting.jobRegion(job);
-        if (JobCapturePolicy.sourceSite(job.sourceUrl) === "jobright" &&
-          (region !== "us" || job.selectedRegionSource !== "search-control"))
-          throw new Error("Select United States in Jobright's search country filter, then reopen the job before saving.");
-        const capturedJob = { ...job, ...(region ? { selectedRegion: region, profileRoutingVersion: JobProfileRouting.VERSION } : {}),
-          ...(JobCapturePolicy.sourceSite(job.sourceUrl) === "jobright"
-            ? { isEasyApply: job.isEasyApply !== false || !JobCapturePolicy.publicUrl(job.applyUrl) } : {}) };
-        const records = await read();
+        const records = await storedRecords();
+        if (clearing || generation !== recoveryGeneration) throw cancelled();
         const sourceIdentity = JobCapturePolicy.sourceSite(job.sourceUrl) === "jobright" ? `jobright:${job.jobId || job.sourceUrl}` : job.jobId || job.sourceUrl || "";
         const identity = JSON.stringify([sourceIdentity, job.company, job.title, job.description, state.sheetUrl, region ? "automatic" : profile, ...(region ? [region] : [])]);
         const existing = records.find((entry) => entry.identity === identity && !entry.terminal);
-        if (existing) return { status: "researching", ...(existing.state === "requesting" ? { queued: true } : {}), requestId: existing.requestId, replayed: true, profile: existing.profile, profileRouting: existing.profileRouting };
+        if (existing) return { existing, result: { status: "researching", ...(existing.state === "requesting" ? { queued: true } : {}), requestId: existing.requestId, replayed: true, profile: existing.profile, profileRouting: existing.profileRouting } };
         if (records.filter((entry) => !entry.terminal).length >= 100) throw new Error("Too many jobs are being researched. Wait for the current jobs to finish.");
-        const routing = region ? JobProfileRouting.snapshot(capturedJob, await sheetClient.getOptions({ refresh: true })) : null;
-        const selection = routing && region !== "us" ? JobProfileRouting.choose(capturedJob, routing) : null;
-        const settings = await selectedSettings();
         const record = { requestId: cryptoImpl.randomUUID(), identity, job: capturedJob, model: settings.selectedModel, reasoningEffort: settings.selectedReasoningEffort,
           profile: selection?.profile ?? (routing ? "" : profile), tabId,
           ...(routing ? { profileRouting: routing } : {}), ...(selection ? { profileSelection: selection } : {}),
@@ -327,25 +444,56 @@
         const historyLimit = Math.max(0, 199 - active.length);
         const history = historyLimit ? records.filter((entry) => entry.terminal && !entry.saveClaim && Date.now() - entry.createdAt < MAX_AGE).slice(-historyLimit) : [];
         const next = [...history, ...active, record];
-        await write(next);
-        if (selection) await onProfileSelected(record, selection);
-        try {
-          freezeAcceptedSettings(record, await request("", submission(record)));
-          record.state = "researching";
-          await write(next);
-        } catch (error) {
-          if (error.retryableResearch) {
-            await notSaved(record, { stage: "submission", status: "pending", reason: error.message, error, willRetry: true });
-            await write(next);
-            return { status: "researching", queued: true, requestId: record.requestId, profile: record.profile, profileRouting: record.profileRouting };
-          }
-          if (error.status) { record.terminal = true; record.state = "failed"; await write(next); }
-          await notSaved(record, { stage: "submission", status: record.terminal ? "failed" : "pending", reason: error.message, error, willRetry: !record.terminal });
-          error.notSavedReported = true;
-          throw error;
-        }
-        return { status: "researching", requestId: record.requestId, profile: record.profile, profileRouting: record.profileRouting };
+        await persist(next);
+        if (clearing || generation !== recoveryGeneration) throw cancelled();
+        return { record, result: { status: "researching", queued: true, requestId: record.requestId,
+          profile: record.profile, profileRouting: record.profileRouting } };
       });
+      if (clearing || generation !== recoveryGeneration) throw cancelled();
+      if (admitted.existing) return admitted.result;
+      const busy = processingPending > 0;
+      const processing = serial(() => submit(admitted.record.requestId, generation));
+      if (busy) { void processing.catch(() => {}); return admitted.result; }
+      return processing;
+    }
+    async function submit(requestId, generation) {
+      if (generation !== recoveryGeneration) return { status: "skipped", reason: cancelled().message };
+      const records = await read(), record = records.find(entry => entry.requestId === requestId);
+      if (!record || record.terminal) return { status: "skipped", reason: "The research request is no longer queued." };
+      if (record.state !== "requesting") return { status: "researching", requestId, replayed: true, profile: record.profile, profileRouting: record.profileRouting };
+      const state = await sheetClient.getStatus();
+      if (generation !== recoveryGeneration) return { status: "skipped", reason: cancelled().message };
+      if (!state.configured || state.sheetUrl !== record.sheetUrl) {
+        record.terminal = true; record.state = "cancelled";
+        await write(records);
+        await notSaved(record, { stage: "queue", reason: !state.configured ? "ApplicantAlly folder configuration was cleared."
+          : "The ApplicantAlly destination changed after this job was captured." });
+        return { status: "skipped", reason: "The original ApplicantAlly destination is no longer selected." };
+      }
+      if (record.profileSelection) await onProfileSelected(record, record.profileSelection);
+      if (generation !== recoveryGeneration) return { status: "skipped", reason: cancelled().message };
+      try {
+        freezeAcceptedSettings(record, await request("", submission(record)));
+        if (generation !== recoveryGeneration) return { status: "skipped", reason: cancelled().message };
+        record.state = "researching";
+        await write(records);
+      } catch (error) {
+        if (generation !== recoveryGeneration || error.code === "RESEARCH_QUEUE_CANCELLED") return { status: "skipped", reason: cancelled().message };
+        if (record.profileRouting?.version === 2 && error.status === 400 && /profile routing request is invalid|unrecognized.*profileSelectionContext/iu.test(error.message || "")) {
+          error.code = "RESEARCH_PROFILE_POLICY_UNSUPPORTED";
+          error.message = "The running research helper uses the old profile criteria. Restart the updated research helper, then retry this capture.";
+        }
+        if (error.retryableResearch) {
+          await notSaved(record, { stage: "submission", status: "pending", reason: error.message, error, willRetry: true });
+          await write(records);
+          return { status: "researching", queued: true, requestId: record.requestId, profile: record.profile, profileRouting: record.profileRouting };
+        }
+        if (error.status) { record.terminal = true; record.state = "failed"; await write(records); }
+        await notSaved(record, { stage: "submission", status: record.terminal ? "failed" : "pending", reason: error.message, error, willRetry: !record.terminal });
+        error.notSavedReported = true;
+        throw error;
+      }
+      return { status: "researching", requestId: record.requestId, profile: record.profile, profileRouting: record.profileRouting };
     }
     async function reconcileStorageRecovery(records, state, generation) {
       const reconciliation = { responses: new Map(), outage: null }, now = Date.now();
@@ -395,9 +543,11 @@
       }
       return reconciliation;
     }
-    async function poll() {
+    function poll() {
+      if (polling) return polling;
       const recoveryAtStart = recoveryGeneration;
-      return serial(async () => {
+      const operation = serial(async () => {
+        if (clearing || recoveryAtStart !== recoveryGeneration) return;
         const records = await read();
         // Saved terminal records still owe an ACK if the worker went offline
         // after close. Retrying it must never repeat or reverse their save.
@@ -458,6 +608,7 @@
             await notSaved(record, { stage: "research", status: record.terminal ? "failed" : "pending", reason: error.message, error, willRetry: !record.terminal });
             continue;
           }
+          if (recoveryAtStart !== recoveryGeneration) return;
           freezeAcceptedSettings(record, response);
           if (!["completed", "failed"].includes(response.state)) {
             if (response.error) await notSaved(record, { stage: "research", status: "pending", reason: response.error, research: response, willRetry: true });
@@ -484,8 +635,20 @@
             continue;
           }
           try {
+            // A reply can arrive after the selected folder changed or Clear
+            // invalidated this processing generation. Recheck before a write.
+            const current = await sheetClient.getStatus();
+            if (recoveryAtStart !== recoveryGeneration) return;
+            if (!current.configured || current.sheetUrl !== record.sheetUrl) {
+              if (record.saveClaim) await cancelSaveClaim(record, records);
+              record.terminal = true; record.state = "cancelled";
+              await write(records);
+              await notSaved(record, { stage: "queue", reason: !current.configured ? "ApplicantAlly folder configuration was cleared."
+                : "The ApplicantAlly destination changed after this job was captured." });
+              continue;
+            }
             if (record.profileRouting && !record.profileSelection) {
-              record.profileSelection = JobProfileRouting.choose(record.job, record.profileRouting, response.result?.experience);
+              record.profileSelection = JobProfileRouting.choose(record.job, record.profileRouting, response.result?.experience, response.result?.role, response.result?.profileSelection);
               record.profile = record.profileSelection.profile;
               await write(records);
               await onProfileSelected(record, record.profileSelection);
@@ -498,9 +661,22 @@
               await write(records);
             }
             if (await bannedCompanies.has(job.company)) throw Object.assign(new Error("Skipped: company is banned."), { code: "BANNED_COMPANY" });
+            if (record.profileRouting?.version === 2 && record.profileRouting.region === "us") {
+              const fresh = await sheetClient.getProfileCandidates();
+              const identity = context => JSON.stringify([context.candidates.map(p => [p.profileId, p.revision]).sort((a, b) => a[0].localeCompare(b[0])),
+                context.unavailable.map(p => p.profileId).sort()]);
+              if (identity(fresh) !== identity(record.profileRouting)) {
+                if (record.saveClaim) record.profileContextChanged = true;
+                else throw Object.assign(new Error("The enabled registered profiles changed after research. Retry this capture using their current facts."), { code: "PROFILE_CONTEXT_CHANGED" });
+              }
+            }
+            // Profile evidence stays in the durable research record; Info is
+            // reserved for the job's application details and existing notes.
+            if (recoveryAtStart !== recoveryGeneration) return;
             const result = await saveJob(record, job, records, response);
+            if (recoveryAtStart !== recoveryGeneration) return;
             try { await onSaved(job.company); } catch { /* Post-save UI updates cannot reverse a confirmed file save. */ }
-            try { await onOutcome(record, "Saved to ApplicantAlly.", result); } catch { /* Reporting and notifications remain independent of saving. */ }
+            try { await onOutcome(record, record.profileSelection?.unresolved ? `Saved to ApplicantAlly. Profile unresolved: ${record.profileSelection.reason}` : "Saved to ApplicantAlly.", result); } catch { /* Reporting and notifications remain independent of saving. */ }
           } catch (error) {
             if (error.saveStatePersistence) throw error;
             if (error.saveCoordination || error.code === "LOCAL_STORE_UNAVAILABLE") {
@@ -524,21 +700,29 @@
           }
         }
         await write(records);
-      });
+      }).catch(error => { if (error.code !== "RESEARCH_QUEUE_CANCELLED") throw error; });
+      const result = operation.finally(() => { if (polling === result) polling = null; });
+      polling = result;
+      return result;
     }
-    function clear() { recoveryGeneration++; recoveryDestination = null; recoveryClientAvailable = false; return serial(async () => {
-      const records = await read();
-      for (const record of records) if (record.saveClaim?.phase === "settle") await settleSaveClaim(record, records);
-      for (const record of records.filter(entry => !entry.terminal)) {
-        if (record.saveClaim) await cancelSaveClaim(record, records);
-        record.state = "cancelled";
-        await notSaved(record, { stage: "queue", reason: "Pending research was cleared by the user." });
-      }
-      const retained = records.filter(record => record.saveClaim);
-      if (retained.length) await write(retained);
-      else { await storage.remove(STORAGE_KEY); await alarms.clear(ALARM); }
-    }); }
-    return { start, poll, clear, getModels, setModel, setReasoningEffort, startWorker };
+    function clear() {
+      if (clearOperation) return clearOperation;
+      recoveryGeneration++; clearing = true; recoveryDestination = null; recoveryClientAvailable = false;
+      clearOperation = serial(async () => {
+        const records = await read();
+        for (const record of records) if (record.saveClaim?.phase === "settle") await settleSaveClaim(record, records);
+        for (const record of records.filter(entry => !entry.terminal)) {
+          if (record.saveClaim) await cancelSaveClaim(record, records);
+          record.state = "cancelled";
+          await notSaved(record, { stage: "queue", reason: "Pending research was cleared by the user." });
+        }
+        const retained = records.filter(record => record.saveClaim);
+        if (retained.length) { records.splice(0, records.length, ...retained); await write(records); }
+        else await stateSerial(async () => { await storage.remove(STORAGE_KEY); await alarms.clear(ALARM); });
+      }).finally(() => { clearing = false; clearOperation = null; });
+      return clearOperation;
+    }
+    return { start, poll, clear, getModels, setModel, setReasoningEffort, startWorker, getAuth, startSignIn };
   }
   root.JobResearchClient = Object.freeze({ create, ALARM });
 })(typeof globalThis === "undefined" ? this : globalThis);

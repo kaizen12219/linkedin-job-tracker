@@ -1,0 +1,51 @@
+diff --git a/job-research.js b/job-research.js
+index 0d41093..3322ce9 100644
+--- a/job-research.js
++++ b/job-research.js
+@@ -167,9 +167,9 @@ function needsExperience(job) { return job.profileRoutingVersion === ProfileRout
+ function experienceInstructions(job) {
+   if (!needsExperience(job)) return "";
+   return `For this US capture, every SAVE also requires experience={minimumYears:<number or null>, scope:<senior or ordinary>, evidence:<exact 24–2000 character captured-description quote>}.
+-An explicit statement such as "No minimum years of experience" means minimumYears=null, not zero. In that case use scope. End-to-end ownership of complex migrations, independently scoping ambiguous customer problems, and product/technical decisions that shape the roadmap can establish senior individual-contributor scope without people management.
++An explicit statement such as "No minimum years of experience" means minimumYears=null, not zero. Still classify scope for evidence; missing years do not select the lower-experience profile. End-to-end ownership of complex migrations, independently scoping ambiguous customer problems, and product/technical decisions that shape the roadmap can establish senior individual-contributor scope without people management.
+ Read the whole description and identify the REQUIRED minimum overall software/relevant engineering experience. Use the LOWER bound for ranges (3–5 becomes 3, 4–7 becomes 4). Required 3 years with preferred 5 becomes 3. Ignore preferred/nice-to-have years, employer age, product history and marketing text. Do not substitute a smaller tool-specific requirement when an overall engineering requirement exists (8 overall and 2 React becomes 8). A degree OR experience alternative is not an additional experience requirement. For education-specific alternatives use the bachelor's-degree path, not a master's or doctoral path. Both profiles have bachelor's degrees. Do not infer citizenship, work authorization or skills from names or employers.
+-If no clear required engineering years are stated, use minimumYears=null. ONLY THEN classify the title/description fallback for an eligible role: senior/architect titles or clearly senior technical duties use scope=senior; ordinary/mid-level engineering work supported by duties or role-specific engineering qualifications uses scope=ordinary. Associate/entry-level, Lead and above-Senior roles are excluded before this profile analysis. Explicit 0–4 required years win over a Senior title; explicit 5+ required years win over a generic title. These profile-routing rules never override the role-level exclusions: zero required years alone does not establish an entry-level role. Leadership is not required to recognize a senior technical role. Quote the relevant requirement; for null quote duties or role-specific engineering qualifications supporting the fallback scope. Contract duration is not required experience. Do not invent a number or quote. This is description analysis only: do not access candidate profile files or choose/write a profile. The extension applies the user's fixed routing policy locally.
++If no clear required engineering years are stated, use minimumYears=null. ONLY THEN classify the title/description fallback for an eligible role: senior/architect titles or clearly senior technical duties use scope=senior; ordinary/mid-level engineering work supported by duties or role-specific engineering qualifications uses scope=ordinary. Associate/entry-level, Lead and above-Senior roles are excluded before this profile analysis. Senior, Sr or Architect titles always select the senior profile, including when the required minimum is below five years. Missing required years (minimumYears=null) also select the senior profile, including ordinary/mid-level scope. Only an explicit required minimum below five years in another eligible title selects the lower-experience profile; bounded ranges use their lower bound (3–5 becomes 3, 4–7 becomes 4). Explicit five or more required years select the senior profile. Keep the extracted minimum and exact evidence truthful even when the title determines the profile. These profile-routing rules never override the role-level exclusions: zero required years alone does not establish an entry-level role. Leadership is not required to recognize a senior technical role. Quote the relevant requirement; for null quote duties or role-specific engineering qualifications supporting the fallback scope. Contract duration is not required experience. Do not invent a number or quote. This is description analysis only: do not access candidate profile files or choose/write a profile. The extension applies the user's fixed routing policy locally.
+ `;
+ }
+ 
+diff --git a/lib/profile-routing.cjs b/lib/profile-routing.cjs
+index 58b0791..c254ed4 100644
+--- a/lib/profile-routing.cjs
++++ b/lib/profile-routing.cjs
+@@ -104,14 +104,25 @@
+   function choose(job, routing, experience) {
+     if (!routing || routing.version !== VERSION) return null;
+     let candidate;
++    let reason;
+     if (routing.region === "us") {
+       if (!verifiedExperience(job, experience)) throw failure("PROFILE_ROUTING_UNCONFIRMED", "US experience requirements could not be confirmed. This job has not been saved.");
+-      candidate = experience.minimumYears !== null ? (experience.minimumYears >= 5 ? "kevin" : "jagjeet")
+-        : SENIOR_TITLE.test(text(job.title)) || experience.scope === "senior" ? "kevin" : "jagjeet";
+-    } else candidate = routing.region === "uk" ? "michal" : ["colombia", "latam"].includes(routing.region) ? "jose" : null;
++      if (SENIOR_TITLE.test(text(job.title))) {
++        candidate = "kevin";
++        reason = `Senior-level job title: ${text(job.title)}.`;
++      } else if (experience.minimumYears === null) {
++        candidate = "kevin";
++        reason = "No explicit required engineering experience years; selected Kevin Lee.";
++      } else {
++        candidate = experience.minimumYears >= 5 ? "kevin" : "jagjeet";
++        reason = `Required engineering experience: ${experience.minimumYears}+ years.`;
++      }
++    } else {
++      candidate = routing.region === "uk" ? "michal" : ["colombia", "latam"].includes(routing.region) ? "jose" : null;
++      reason = `Selected region: ${routing.region}.`;
++    }
+     if (!candidate || !routing.profiles?.[candidate]) throw failure("PROFILE_ROUTING_UNAVAILABLE", "The automatic profile is unavailable. This job has not been saved.");
+-    return { profile: routing.profiles[candidate], candidate, label: NAMES[candidate], reason: routing.region !== "us" ? `Selected region: ${routing.region}.`
+-      : experience.minimumYears !== null ? `Required engineering experience: ${experience.minimumYears}+ years.` : "No clear required years; used the role's seniority." };
++    return { profile: routing.profiles[candidate], candidate, label: NAMES[candidate], reason };
+   }
+   const api = Object.freeze({ VERSION, AUTOMATIC, region, regionFromUrl, selectedSearchRegion, selectedRegion, jobRegion, snapshot, choose, verifiedExperience });
+   if (typeof module !== "undefined" && module.exports) module.exports = api;

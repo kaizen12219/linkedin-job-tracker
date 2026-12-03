@@ -72,7 +72,8 @@
       ...(report.research?.retryCount ? { retryCount: report.research.retryCount, retryAt: report.research.retryAt } : {}) };
   }
   function create({ storage = root.chrome?.storage.local, alarms = root.chrome?.alarms, sheetClient, cryptoImpl = root.crypto } = {}) {
-    let tail = Promise.resolve(), state;
+    let tail = Promise.resolve(), deliveryTail = Promise.resolve(), state, flushing = null;
+    const deliveries = new Map();
     const serial = operation => { const result = tail.then(operation, operation); tail = result.catch(() => {}); return result; };
     async function load() {
       if (state) return state;
@@ -91,37 +92,79 @@
       }
     }
     const warning = error => cleanText(error?.message || 'The failure report could not be written.');
-    async function writeEntry(entry) {
-      if (!entry.report.destination && entry.report.destinationUnassigned) {
-        let destination;
-        try {
-          destination = (await sheetClient.getStatus()).sheetUrl;
-        } catch { /* Await the first folder selection; known identities never move. */ }
-        if (destinationPattern.test(destination || '')) {
-          entry.report.destination = destination;
-          delete entry.report.destinationUnassigned;
-          try { await persist(); }
-          catch (error) { return { reportId: entry.report.reportId, written: false, queued: true, warning: warning(error) }; }
+    const currentRevision = (entry, report) => state.entries.includes(entry) && entry.report === report;
+    const pendingReport = reportId => state.entries.some(entry => entry.report.reportId === reportId && !entry.written);
+    async function prepareWrite(entry, report) {
+      let destination;
+      if (!report.destination && report.destinationUnassigned) {
+        try { destination = (await sheetClient.getStatus()).sheetUrl; }
+        catch { /* Await the first folder selection; known identities never move. */ }
+      }
+      return serial(async () => {
+        await load();
+        if (!currentRevision(entry, report) || entry.written) return { result: {
+          reportId: report.reportId, written: currentRevision(entry, report) && entry.written, queued: pendingReport(report.reportId) } };
+        if (!report.destination && report.destinationUnassigned && destinationPattern.test(destination || '')) {
+          report.destination = destination;
+          delete report.destinationUnassigned;
+          await persist();
         }
-      }
-      if (!entry.report.destination) return { reportId: entry.report.reportId, written: false, queued: true,
-        warning: 'Choose the original ApplicantAlly data folder to write this report.' };
-      try {
-        await sheetClient.saveFailureReport(entry.report, { sheetUrl: entry.report.destination });
-        entry.written = true;
-        if (!transient.has(entry.report.status)) state.entries = state.entries.filter(value => value !== entry);
-        await persist();
-        return { reportId: entry.report.reportId, written: true, queued: false };
-      } catch (error) {
-        // Retain a successful write too if Chrome storage cannot acknowledge it;
-        // the next flush rewrites the same UUID file without duplicate job files.
-        entry.written = false;
-        if (!state.entries.includes(entry)) state.entries.push(entry);
-        try { await persist(); } catch { /* Keep the in-memory outbox available for another attempt. */ }
-        return { reportId: entry.report.reportId, written: false, queued: true, warning: warning(error) };
-      }
+        if (!report.destination) return { result: { reportId: report.reportId, written: false, queued: true,
+          warning: 'Choose the original ApplicantAlly data folder to write this report.' } };
+        return { destination: report.destination };
+      });
     }
-    function record(job, details = {}) {
+    function writeEntry(entry, report) {
+      if (deliveries.has(report)) return deliveries.get(report);
+      // Filesystem delivery has its own queue. A hung writer must never hold
+      // the durable state queue used by later reports or saved-job outcomes.
+      const operation = deliveryTail.then(async () => {
+        try {
+          const prepared = await prepareWrite(entry, report);
+          if (prepared.result) return prepared.result;
+          await sheetClient.saveFailureReport(report, { sheetUrl: prepared.destination });
+          return await serial(async () => {
+            // Recording/resolving the same UUID can replace its report while
+            // this write is pending. Its newer revision still needs delivery.
+            if (!currentRevision(entry, report)) return { reportId: report.reportId, written: true, queued: pendingReport(report.reportId) };
+            entry.written = true;
+            if (!transient.has(report.status)) state.entries = state.entries.filter(value => value !== entry);
+            try {
+              await persist();
+              return { reportId: report.reportId, written: true, queued: false };
+            } catch (error) {
+              // A completed file write remains unacknowledged if storage
+              // fails. Retain its UUID so a later flush safely rewrites it.
+              entry.written = false;
+              if (!state.entries.includes(entry)) state.entries.push(entry);
+              try { await persist(); } catch { /* Keep the in-memory retry available. */ }
+              return { reportId: report.reportId, written: false, queued: true, warning: warning(error) };
+            }
+          });
+        } catch (error) {
+          return serial(async () => {
+            if (currentRevision(entry, report)) {
+              entry.written = false;
+              try { await persist(); } catch { /* Keep the in-memory retry available. */ }
+            }
+            return { reportId: report.reportId, written: false, queued: pendingReport(report.reportId), warning: warning(error) };
+          });
+        }
+      });
+      const result = operation.finally(() => { if (deliveries.get(report) === result) deliveries.delete(report); });
+      deliveries.set(report, result);
+      deliveryTail = result.catch(() => {});
+      return result;
+    }
+    function finishQueued(queued, deferDelivery, extra = {}) {
+      if (queued.result) return queued.result;
+      if (deferDelivery) {
+        void flush().catch(() => {});
+        return { ...extra, reportId: queued.report.reportId, written: false, queued: true };
+      }
+      return writeEntry(queued.entry, queued.report).then(result => ({ ...extra, ...result }));
+    }
+    function record(job, details = {}, { deferDelivery = false } = {}) {
       return serial(async () => {
         let reportId;
         try {
@@ -150,36 +193,49 @@
           else { entry = { report, written: false }; state.entries.push(entry); }
           entry.report = report; entry.written = false;
           await persist(); // Always persist before attempting a filesystem write.
-          return writeEntry(entry);
-        } catch (error) { return { reportId: reportId || null, written: false, queued: true, warning: warning(error) }; }
-      });
+          return { entry, report };
+        } catch (error) { return { result: { reportId: reportId || null, written: false, queued: true, warning: warning(error) } }; }
+      }).then(queued => finishQueued(queued, deferDelivery));
     }
     function flush() {
-      return serial(async () => {
+      if (flushing) return flushing;
+      const operation = (async () => {
         try {
-          await load(); await persist();
-          const results = [];
-          for (const entry of [...state.entries]) if (!entry.written) results.push(await writeEntry(entry));
+          const results = [], attempted = new Set();
+          for (;;) {
+            const pending = await serial(async () => {
+              await load(); await persist();
+              return state.entries.filter(entry => !entry.written && !attempted.has(entry.report)).map(entry => ({ entry, report: entry.report }));
+            });
+            if (!pending.length) break;
+            for (const { entry, report } of pending) {
+              attempted.add(report);
+              results.push(await writeEntry(entry, report));
+            }
+          }
           return { written: results.filter(value => value.written).length, queued: state.entries.filter(value => !value.written).length,
             warnings: results.filter(value => value.warning).map(value => value.warning) };
         } catch (error) { return { written: 0, queued: state?.entries.length || 0, warnings: [warning(error)] }; }
-      });
+      })();
+      const result = operation.finally(() => { if (flushing === result) flushing = null; });
+      flushing = result;
+      return result;
     }
-    function resolve(requestId) {
+    function resolve(requestId, { deferDelivery = false } = {}) {
       return serial(async () => {
         try {
           await load();
           const entry = state.entries.find(value => value.report.requestId === requestId && ['pending', 'save-unconfirmed'].includes(value.report.status));
-          if (!entry) return { resolved: false };
+          if (!entry) return { result: { resolved: false } };
           const previous = entry.report;
           entry.report = { ...previous, updatedAt: new Date().toISOString(), status: 'saved', stage: 'saved',
             reason: 'The job was saved successfully after retry.', willRetry: false,
             history: [...previous.history, historyEntry(previous)].slice(-50) };
           entry.written = false;
           await persist();
-          return { resolved: true, ...await writeEntry(entry) };
-        } catch (error) { return { resolved: false, queued: true, warning: warning(error) }; }
-      });
+          return { entry, report: entry.report };
+        } catch (error) { return { result: { resolved: false, queued: true, warning: warning(error) } }; }
+      }).then(queued => finishQueued(queued, deferDelivery, { resolved: true }));
     }
     return Object.freeze({ record, flush, resolve });
   }

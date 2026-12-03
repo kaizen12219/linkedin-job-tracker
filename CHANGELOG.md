@@ -1,5 +1,124 @@
 # Changelog
 
+## 0.11.1 — 2026-11-11
+
+- Keep profile-selection explanations out of the job's Notes/Info field, including unresolved selections. Retain the selected profile, overall-years checks and explanations in the research record; keep unresolved explanations available in the capture result.
+- Preserve the job's source link, application contacts, remote-work evidence and other existing notes.
+
+## 0.11.0 — 2026-11-09
+
+- Choose the most relevant enabled registered US profile using its documented facts, replacing fixed name, title, data-role and five-year routing rules. Require enough documented overall experience; specialty-specific and preferred years inform relevance only.
+- Read and verify saved profile revisions, send factual work/education/skill excerpts to the existing research session, and check the chosen profile, cited facts and non-overlapping employment dates locally. Missing dates do not invent tenure; month-only dates use conservative bounds and technical internships are identified as such.
+- Save otherwise eligible jobs as Pending with a blank profile and a specific explanation when no enabled profile has sufficient evidence. Retain selection reasons in Info, guard profile changes before saving, and preserve the frozen policy of already admitted version 1 captures.
+- Pair with research helper 2.4.0. Report an unsupported older running helper clearly. Keep independent engineering, seniority, remote-work, application-route, duplicate and save-ownership checks.
+
+## 0.10.0 — 2026-11-06
+
+- Add Miles Lacy for verified US data engineering roles, ahead of Senior/title and required-experience routing. Resolve the enabled registered profile, including `miles-m-lacy`, and report an unavailable or ambiguous Miles profile instead of falling back to another candidate.
+- Separate data engineering from AI/ML in the research criteria. Production pipelines, ETL/ELT, warehouses and engineering of analytics data platforms/models can select Miles; AI/ML and reporting alone retain their own classification. Preserve all role, seniority, remote, application-route and exact-evidence checks.
+- Freeze Miles with each capture when available, update the popup to list all three US profiles, and retain older research helper compatibility for clear data engineering titles with verified engineering evidence. Use helper 2.3.0 for semantic data-engineering classification under generic titles.
+
+## 0.9.7 — 2026-11-06
+
+- Select Kevin Lee for eligible US Senior/Sr/Architect titles even when the required experience is below five years, and for every eligible US role with no stated required years, including ordinary/mid-level roles.
+- Reserve Jagjeet Wani for other eligible US titles with an explicit required minimum below five years. Keep the lower bound for required ranges such as 3–5 or 4–7, ignore preferred years, and retain exact-description evidence and all independent eligibility checks.
+- Pair with research helper 2.2.5 guidance and shared routing while preserving experience extraction and compatibility with helper 2.2.4; the extension applies the final profile selection locally.
+
+## 0.9.6 — 2026-11-04
+
+- Accept an unchanged description when the current selection has an independently verified public response matching that exact job, instead of incorrectly treating identical text as the previous job's description.
+- Keep an authorized collection selection alive when LinkedIn recycles its result card and the rendered job details still match. Preserve selection ownership, Stop, search-change, and wrong-job checks.
+- Report the actual loading, selection, mismatch, or stability failure in the main not-saved reason. Keep bounded loading waits and distinguish a description-loading timeout from details that loaded but could not be safely associated with the selection.
+
+## 0.9.5 — 2026-11-04
+
+- Accept a clear remote-work title when the workplace label is unknown or missing, including “Senior ERP (Workday) Engineer - Remote.” Keep the exact title as remote evidence instead of requiring a second remote statement in the description.
+- Apply the same remote-title rule in the research prompt, completion tool, worker verification and extension save verification. Keep Hybrid and On-site description checks and reject conflicting required office attendance or titles that refer to remote technology rather than a remote work arrangement.
+- Pair with research worker 2.2.4; preserve existing profile routing and independent engineering and application checks.
+
+## 0.9.4 — 2026-11-04
+
+- Accept required experience written as “eight (8) plus years” and other plus-word year requirements. Keep exact quoted evidence and lower-bound range validation, so a valid eight-year requirement can select Kevin without a rejected research callback.
+- Pair with research worker 2.2.3, which recognizes code-level maintenance/debugging and hands-on low-code application architecture as engineering, with the same independent seniority, remote and application checks.
+
+## Research worker 2.2.2 maintenance — 2026-11-04
+
+- Correct false skips of developer roles whose short descriptions establish engineering through qualifications or recruiter notes rather than explicit daily duties. Recognize Salesforce and full-stack .NET/C# engineering in role context, with the same guidance in the prompt and completion tool.
+- Keep exact quoted evidence and all existing seniority, remote, application-route and profile checks. Bare technology lists in administrative or support roles remain insufficient.
+- Keep the extension at 0.9.3; this criteria update changes the research worker only.
+
+## 0.9.3 — 2026-11-04
+
+- Repair research startup after an application update removes the original Node runtime. The Windows helper now installs and verifies its own runtime, preserving running copies across later helper updates.
+- Let **Sign in with ChatGPT** reconnect an offline research worker before opening sign-in, with one bounded recovery attempt and shared handling for repeated clicks. Reconnect checks for an already-running worker and confirms startup after a native connection drops.
+- Replace the misleading reload-only recovery error with repair guidance. Clear stale offline sign-in messages, refresh models after account recovery, and prevent older status replies from overriding a successful reconnect.
+
+## Research worker 2.2.1 maintenance — 2026-10-28
+
+- Restore corrupted research state from original session evidence while preserving existing jobs, reports, browser queues and damaged originals. Existing pending captures retry with their original identities and frozen settings.
+- Flush and verify worker state before acknowledging work, retain checksum-protected recovery generations, and restore a damaged primary from the latest verified generation. Stop for repair if the latest recovery copy is damaged rather than rolling back accepted work.
+- Keep the extension at 0.9.2; this update changes the standalone research worker only.
+
+## 0.9.2 — 2026-10-24
+
+- Give folder status and the last collection result full-width rows, with folder actions in their own row, so long messages cannot squeeze and overlap the popup controls.
+- Keep the collection stop reason readable in the popup while preserving its full technical diagnostics in stored run history.
+
+## 0.9.1 — 2026-10-24
+
+- Refresh sign-in status when refreshing models or returning to the popup, so an earlier worker-update error clears after the worker becomes available.
+- Clearly mark an already signed-in session and disable its sign-in button instead of offering a click that needs no browser login.
+
+## 0.9.0 — 2026-10-23
+
+- Add **Sign in with ChatGPT** in the popup to open the local Codex research process's official browser login, without terminal commands or copying credentials.
+- Show sign-in state, safely reopen a pending attempt, and refresh models after completion. Signing in leaves collection, captured jobs, profiles and model preferences unchanged.
+- Restrict sign-in initiation to the extension popup and official HTTPS login pages. Keep account details and tokens out of popup responses and stored tracker data.
+
+## 0.8.25 — 2026-10-23
+
+- Persist and acknowledge newly captured research requests without waiting behind an older worker poll or native save. Preserve original request identities, settings, profile rules and destinations while processing queued work separately.
+- Keep optional result toasts, card styling and popup profile updates out of the research processing path, so an unresponsive page cannot block later captures.
+- Give a delayed runtime reply a short delivery grace before reporting its timeout, without resending the operation. Record which operation timed out, retain uncertain capture status and make Stop cancel pending reply waits.
+
+## 0.8.24 — 2026-10-23
+
+- Ignore loading indicators inside individual Jobright cards when checking whether the results feed is loading, so a card's spinner cannot prevent collection from reaching and retrying the bottom of the list.
+- Require an end-of-jobs message to retain a visible area after intersecting the viewport and all ancestor clipping regions. An end message hidden by nested clipping cannot finish collection.
+
+## 0.8.23 — 2026-10-23
+
+- Keep automatic Jobright collection and Stop responsive when an optional not-saved report never replies. Bound the report wait, release it on Stop, and ignore late acknowledgements without retrying a capture.
+- Acknowledge failure reports and saved-status updates after their outbox is persisted, then deliver report files separately. A slow report file can no longer block later reports, research outcomes or confirmed-save notifications.
+- Preserve report destinations and history across deferred delivery. A late write cannot acknowledge or remove a newer update for the same report.
+
+## 0.8.22 — 2026-10-23
+
+- Retain verified Jobright results-link and filter snapshots across asynchronous transitions. When the page has already returned to results but its filters temporarily unmount, reopen the same observed results link once after a hydration grace period, then require freshly restored, identical search controls before collecting another job.
+- Reconcile that return transition after paced waits, company checks, reports, accepted captures and active checkpoints. Preserve accepted capture counts before navigation recovery, and avoid recovery actions during final shutdown.
+- Prefer fresh complete search preferences over cached raw button text, so decorative topbar updates cannot falsely report a changed search.
+- Report an unrecoverable results return once within its 90-second deadline; failure reporting cannot start a second recovery attempt.
+- Continue rejecting changed searches, altered or hidden results links, missing initial filter proof, and user Stop. Add prior-results proof diagnostics for any remaining return timeout.
+
+## 0.8.21 — 2026-10-23
+
+- Keep Jobright waiting and retrying bottom loading when its infinite feed is quiet. Remove the 30–75-second silence heuristic that could incorrectly report the last results page; successful completion now requires a stable, visible end-of-jobs message in the results list.
+- Wait through delayed Jobright loaders without a fixed results-loading deadline, while retaining Stop, frozen-search checks and errors for scrolling that cannot move. Retry the bottom threshold from farther above it, and use the actual outer/page scroll owner where needed.
+- Treat Jobright as one virtualized feed so recycled mounted card sets cannot cause a false repeated-page failure. Keep exact selected-job verification, save deduplication and Kevin/Jagjeet routing.
+- Preserve startup/return errors in the popup's last-run reason as well as errors raised after collection begins.
+
+## 0.8.20 — 2026-10-23
+
+- Find Jobright's actual results scroll container, including nested lists. Verify scroll movement instead of looping forever after a no-op scroll request.
+- Re-enter the bottom loading threshold during end confirmation so a temporarily busy feed receives another scroll event. Allow a longer quiet window for delayed background-page loads, and continue collecting delayed batches while retaining Stop, search and exact job identity checks.
+- Keep repeated resume requests for the same preparing or running Jobright session from invalidating its navigation guards and stopping collection.
+- Retain bounded collection finish/stop/error reasons in local diagnostics and the popup after the temporary page notice disappears.
+
+## 0.8.19 — 2026-10-23
+
+- Accept German year units and number/range wording in exact job-description evidence. Route adorsys's required 2–3 years to Jagjeet using the lower bound, while rejecting incorrect upper bounds and unrelated evidence.
+- Recheck unvisited jobs after saving a collection checkpoint and after asynchronous end confirmation. A Jobright batch arriving at either boundary continues collecting instead of being included in a premature finished result.
+
 ## 0.8.18 — 2026-10-22
 
 - Verify the lower bound of spelled-out and mixed experience ranges, including “Three to five years.” Accept the required three-year minimum for Jagjeet and reject an incorrect five-year result; preserve exact job-description evidence checks.

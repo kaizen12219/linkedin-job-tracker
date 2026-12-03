@@ -3,7 +3,7 @@
   const text = (value) => String(value ?? "").replace(/\s+/gu, " ").trim();
   const key = (value) => text(value).toLocaleLowerCase("en-US");
   const ROLE_CATEGORIES = Object.freeze(["software-development", "web-development", "mobile-development",
-    "infrastructure-engineering", "data-ai-engineering", "test-automation"]);
+    "infrastructure-engineering", "data-engineering", "data-ai-engineering", "test-automation"]);
   // Title keywords can only reject clear exclusions. They never approve a job.
   const EXCLUDED_TITLE = /\b(?:business\s+(?:systems?\s+)?analyst|data\s+analyst|(?:product|project|program(?:me)?)\s+manager|scrum\s+master|recruiter|recruitment\s+(?:consultant|manager|coordinator)|talent\s+acquisition|sales\s+(?:representative|executive|manager)|account\s+executive|business\s+development\s+(?:representative|manager)|(?:it|desktop|technical)\s+support|help\s*desk|service\s+desk|manual\s+(?:qa|test(?:er|ing)?))\b/iu;
   const HIGHER_LEVEL = "(?:staff|principal|distinguished|fellow|chief)";
@@ -147,7 +147,7 @@
     } catch { return ""; }
   }
   function needsRemoteCheck(job) {
-    // Missing or unfamiliar labels must never bypass the remote-work gate.
+    // Missing or unfamiliar labels still require a verified evidence quote.
     return key(job?.workplaceType) !== "remote";
   }
   const FULLY_REMOTE = /\b(?:fully|completely|entirely|exclusively|permanently)\s*[-–—]?\s*remote\b|\b100\s*%\s*[-–—]?\s*remote\b|\bremote[- ]only\b|\b(?:work|working)\s+from\s+anywhere\b|\bfull[- ]time\s+remote\b|\bremote\s+(?:on\s+)?a\s+full[- ]time\s+basis\b/iu;
@@ -179,9 +179,59 @@
       return true;
     });
   }
+  function titleOffersRemoteWork(title) {
+    const value = key(title).replace(/[–—]/gu, "-");
+    // Mixed or conflicting title modes cannot establish an entirely remote
+    // arrangement on their own, even if one alternative says Remote.
+    if (/\b(?:hybrid|on[- ]?site|in[- ]office|office[- ]based|in[- ]person)\b/iu.test(value)) return false;
+    const cues = /\b(?:(?:fully|completely|entirely|exclusively|permanently)\s*[-–—]?\s*remote|100\s*%\s*[-–—]?\s*remote|remote|(?:work|working)[- ]+from[- ]+(?:home|anywhere)|wfh|telecommut(?:e|ing)|telework(?:ing)?)\b/giu;
+    let offered = false;
+    for (const match of value.matchAll(cues)) {
+      const before = value.slice(0, match.index);
+      const after = value.slice(match.index + match[0].length);
+      // Remote Desktop/Sensing describe the subject of the work. A separate
+      // work-mode cue later in the same title can still establish remote work.
+      if (/^[- ]*(?:desktop|sensing|sensors?|access|control|monitoring|management|devices?|operations?|support|assistance|equipment|first|friendly|capable|enabled)\b/iu.test(after)) continue;
+      if (/\b(?:no|not|never|non|cannot|can't|isn't|aren't|won't|may|might|could|potential(?:ly)?|possible|possibly|future|eventual(?:ly)?)\b.{0,50}$/iu.test(before)) return false;
+      if (/^.{0,30}\b(?:unavailable|not\s+(?:available|possible|offered|supported|permitted|allowed|guaranteed)|may|might|could|potential(?:ly)?|possible|possibly|only\s+(?:after|if)|if\s+(?:(?:client|manager|employer)\s+)?approved|subject\s+to\s+(?:(?:client|manager|employer)\s+)?approval|after\s+probation|in\s+(?:the\s+)?future)\b/iu.test(after)) return false;
+      offered = true;
+    }
+    return offered;
+  }
+  function titleRemoteConflictsWithDescription(description) {
+    const value = key(description).replace(/[–—]/gu, "-");
+    const workModeText = value.replace(/\bremote[- ]+(?:desktop|sensing|sensors?|access|control|monitoring|management|devices?|operations?|support|assistance|equipment)\b/giu, "[remote technology]");
+    // These phrases deny a remote arrangement, rather than merely mentioning
+    // remote technology or saying that office attendance is not required.
+    if (/\b(?:not|never|no|non)[- ]*(?:(?:a|an|the)\s+)?(?:(?:fully|completely|entirely)\s+|100\s*%\s*)?remote\b|\bremote\s+(?:work|working|arrangements?|options?)\s+(?:(?:is|are)\s+)?(?:unavailable|unsupported|not\s+(?:available|offered|permitted|allowed|possible))\b/iu.test(workModeText)) return true;
+    // Explicit modes for this position override a contradictory title suffix.
+    // References to hybrid cloud systems or other employees' workplaces do not.
+    if (/\b(?:this|the|our)\s+(?:role|position|job)\s+(?:is|will\s+be)\s+(?:(?:a|an|primarily|strictly|entirely)\s+)*(?:hybrid|on[- ]?site|in[- ]office|office[- ]based|in[- ]person)\b|\b(?:this|it)\s+(?:is|will\s+be)\s+(?:(?:a|an|primarily|strictly|entirely)\s+)*(?:hybrid|on[- ]?site|in[- ]office|office[- ]based|in[- ]person)\s+(?:role|position|job)\b|\b(?:workplace|work[- ]mode|work[- ]arrangement|location)\s*:\s*(?:hybrid|on[- ]?site|in[- ]office|office[- ]based|in[- ]person)\b/iu.test(value)) return true;
+    return false;
+  }
+  function unknownTitleRemoteOffer(job) {
+    const workplace = key(job?.workplaceType);
+    if (workplace && workplace !== "unknown") return false;
+    const description = job?.description ?? job?.jobDescription;
+    if (requiredOfficeAttendance(description) || titleRemoteConflictsWithDescription(description)) return false;
+    return titleOffersRemoteWork(job?.title ?? job?.jobTitle);
+  }
+  function remoteEvidenceSource(job, evidence) {
+    const quote = text(evidence);
+    if (quote.length < 8) return "";
+    const description = job?.description ?? job?.jobDescription;
+    if (hasFullyRemoteOffer(description) && hasFullyRemoteOffer(quote) && key(description).includes(key(quote))) return "description";
+    // The full captured title preserves the role/work-mode context. A generic
+    // Remote substring is insufficient callback evidence for this fallback.
+    if (unknownTitleRemoteOffer(job) && key(quote) === key(job?.title ?? job?.jobTitle)) return "title";
+    return "";
+  }
+  function verifiedRemote(job, result) {
+    return !needsRemoteCheck(job) || (result?.fullyRemote === true && !!remoteEvidenceSource(job, result.remoteEvidence));
+  }
   function remoteSkipReason(job) {
-    return needsRemoteCheck(job) && !hasFullyRemoteOffer(job?.description ?? job?.jobDescription)
-      ? "The job description does not explicitly offer fully remote work without required office attendance. Nothing was added."
+    return needsRemoteCheck(job) && !hasFullyRemoteOffer(job?.description ?? job?.jobDescription) && !unknownTitleRemoteOffer(job)
+      ? "Fully remote work without required office attendance was not established by the description or an eligible unknown-label job title. Nothing was added."
       : "";
   }
   function needsResearch(job) { return !roleSkipReason(job); }
@@ -195,10 +245,7 @@
     if (key(result.company) !== key(job.company) || key(result.title) !== key(job.title ?? job.jobTitle)) return null;
     if (!verifiedRole(job, result)) return null;
     if (job.applicationsClosed === true) return null;
-    if (remoteSkipReason(job)) return null;
-    if (needsRemoteCheck(job) && (result.fullyRemote !== true ||
-      text(result.remoteEvidence).length < 8 || !hasFullyRemoteOffer(result.remoteEvidence) ||
-      !key(job.description ?? job.jobDescription).includes(key(result.remoteEvidence)))) return null;
+    if (!verifiedRemote(job, result)) return null;
     const output = { ...job };
     const findings = [];
     const emails = [];
@@ -246,13 +293,14 @@
       findings.push(`${item.kind === "poster" ? "Job poster" : "Application"} email: ${item.email}${source ? ` (${source})` : ""}`);
     }
     if (job.isEasyApply === true && !externalUrl && !emails.length) return null;
-    if (needsRemoteCheck(job)) findings.unshift(`Fully remote confirmed: ${text(result.remoteEvidence)}`);
+    if (needsRemoteCheck(job)) findings.unshift(`${remoteEvidenceSource(job, result.remoteEvidence) === "title"
+      ? "Fully remote confirmed from job title" : "Fully remote confirmed"}: ${text(result.remoteEvidence)}`);
     output.info = [text(job.info), ...findings].filter(Boolean).join(" | ").slice(0, 49000);
     // An email-only Easy Apply result keeps the current job URL for reference.
     if (!output.applyUrl && job.isEasyApply === true) output.applyUrl = job.sourceUrl || "";
     return output;
   }
-  const api = Object.freeze({ text, key, ROLE_CATEGORIES, roleSkipReason, verifiedRole, linkedInUrl, portalUrl, sourceSite, supportedJobPage, jobIdFromUrl, validJobId, sourceSearchKey, publicUrl, needsRemoteCheck, hasFullyRemoteOffer, remoteSkipReason, needsResearch, validEmail, verifiedJob });
+  const api = Object.freeze({ text, key, ROLE_CATEGORIES, roleSkipReason, verifiedRole, linkedInUrl, portalUrl, sourceSite, supportedJobPage, jobIdFromUrl, validJobId, sourceSearchKey, publicUrl, needsRemoteCheck, hasFullyRemoteOffer, titleOffersRemoteWork, remoteEvidenceSource, verifiedRemote, remoteSkipReason, needsResearch, validEmail, verifiedJob });
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   else root.JobCapturePolicy = api;
 })(typeof globalThis === "undefined" ? this : globalThis);

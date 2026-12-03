@@ -103,6 +103,45 @@ test("end confirmation waits for a late batch and collects it before confirming 
   assert.equal(h.app.running(), false); assert.equal(h.timers.size, 0);
 });
 
+test("a late batch arriving during the final checkpoint is collected before end confirmation begins", async () => {
+  const pages = [[row(1)]], h = harness(pages), confirmations = [];
+  let appended = false;
+  const checkpoint = h.adapter.checkpoint;
+  h.adapter.checkpoint = async value => {
+    await checkpoint(value);
+    if (!appended && value.visited.includes("1")) {
+      appended = true;
+      pages[0].push(row(2));
+    }
+  };
+  h.adapter.confirmEnd = async () => { confirmations.push(h.captures.map(entry => entry.job.jobId)); return true; };
+  await h.advance(200_000);
+  assert.equal(appended, true);
+  assert.deepEqual(h.captures.map(entry => entry.job.jobId), ["1", "2"]);
+  assert.deepEqual(confirmations, [["1", "2"]], "an unvisited card cannot become part of the quiet-end baseline");
+  assert.equal(h.finishes.length, 1); assert.match(h.finishes[0].message, /last results page/u);
+  assert.equal(h.finishes[0].state.counts.saved, 2);
+  assert.equal(h.app.running(), false); assert.equal(h.timers.size, 0);
+});
+
+test("a late batch arriving as end confirmation resolves is collected before a successful finish", async () => {
+  const pages = [[row(1)]], h = harness(pages), confirmations = [];
+  h.adapter.confirmEnd = async () => {
+    confirmations.push(h.captures.map(entry => entry.job.jobId));
+    if (confirmations.length !== 1) return true;
+    return new Promise(resolve => h.timers.set(Symbol("end-resolution-batch"), { at: h.time + 15_000, callback() {
+      pages[0].push(row(2));
+      resolve(true);
+    } }));
+  };
+  await h.advance(200_000);
+  assert.deepEqual(h.captures.map(entry => entry.job.jobId), ["1", "2"]);
+  assert.deepEqual(confirmations, [["1"], ["1", "2"]]);
+  assert.equal(h.finishes.length, 1); assert.match(h.finishes[0].message, /last results page/u);
+  assert.equal(h.finishes[0].state.counts.saved, 2);
+  assert.equal(h.app.running(), false); assert.equal(h.timers.size, 0);
+});
+
 for (const interruption of ["stop", "search change"]) test(`a pending end confirmation cannot finish successfully or collect a late batch after ${interruption}`, async () => {
   const pages = [[row(1)]], h = harness(pages);
   let confirming = false;
@@ -404,7 +443,7 @@ test("review diagnostics record details becoming unavailable without inventing a
   h.adapter.status = (...args) => { status(...args); if (args[0].startsWith("Reviewing Company 1")) target.description = ""; };
   await h.advance(400_000);
   assert.deepEqual(h.captures.map(entry => entry.job.jobId), ["2"]);
-  assert.match(h.reports[0].reason, /description is not readable/u);
+  assert.match(h.reports[0].reason, /description did not finish loading within 90 seconds/u);
   assert.match(h.reports[0].reason, /details became unavailable=yes/u);
   assert.match(h.reports[0].reason, /changed fields=none \(no fingerprint delta observed\)/u);
 });
@@ -648,4 +687,143 @@ test("reporting failures cannot stop collection or retry a capture", async () =>
   assert.equal(h.reports.length, 1);
   assert.deepEqual(h.captures.map(({ job }) => job.jobId), ["2"]);
   assert.match(h.finishes[0].message, /last results page/);
+});
+
+test("an adapter opting into an unbounded results wait collects a batch arriving after two minutes", async () => {
+  const id = "68f01234567890abcdef1234", pages = [[]];
+  const h = harness(pages, { workerLag: 0, sourceUrl: "https://jobright.ai/jobs/recommend",
+    jobUrl: record => `https://jobright.ai/jobs/info/${record.id}` });
+  let loading = true;
+  h.adapter.more = async () => loading ? "loading" : "bottom";
+  h.adapter.loadingTimeoutMs = () => Infinity;
+  await h.advance(150_000);
+  assert.equal(h.app.running(), true);
+  assert.equal(h.finishes.length, 0, "a quiet infinite feed has not established a terminal result");
+  assert.equal(h.captures.length, 0);
+  pages[0].push(row(id)); loading = false;
+  await h.advance(100_000);
+  assert.deepEqual(h.captures.map(capture => capture.job.jobId), [id]);
+  assert.equal(h.finishes.length, 1);
+  assert.match(h.finishes[0].message, /last results page/u);
+  assert.ok(h.workerWaits.every(delay => delay > 0 && delay <= 20_000));
+  assert.equal(h.app.running(), false); assert.equal(h.timers.size, 0);
+});
+
+for (const interruption of ["Stop", "search change"]) test(`an unbounded results wait still honors ${interruption} after more than two minutes`, async () => {
+  const id = "68f01234567890abcdef1234", pages = [[]];
+  const h = harness(pages, { workerLag: 0, sourceUrl: "https://jobright.ai/jobs/recommend",
+    jobUrl: record => `https://jobright.ai/jobs/info/${record.id}` });
+  let loading = true;
+  h.adapter.more = async () => loading ? "loading" : "bottom";
+  h.adapter.loadingTimeoutMs = () => Infinity;
+  await h.advance(150_000);
+  assert.equal(h.app.running(), true); assert.equal(h.finishes.length, 0);
+  if (interruption === "Stop") h.app.stop("Stopped while waiting for more results."); else h.changeSearch();
+  pages[0].push(row(id)); loading = false;
+  await h.advance(100_000);
+  assert.equal(h.captures.length, 0);
+  assert.equal(h.actions.some(action => action.type === "select"), false);
+  assert.equal(h.finishes.length, 1);
+  assert.match(h.finishes[0].message, interruption === "Stop" ? /Stopped while waiting/u : /search changed/u);
+  assert.doesNotMatch(h.finishes[0].message, /last results page/u);
+  assert.equal(h.app.running(), false); assert.equal(h.timers.size, 0);
+});
+
+for (const limit of [undefined, 999_999]) test(`results loading retains its bounded ${limit === undefined ? "default" : "finite override"} timeout`, async () => {
+  const h = harness([[]], { workerLag: 0 });
+  let loadingStartedAt;
+  h.adapter.more = async () => { loadingStartedAt ??= h.time; return "loading"; };
+  if (limit !== undefined) h.adapter.loadingTimeoutMs = () => limit;
+  const expectedLimit = limit === undefined ? 30_000 : 120_000;
+  await h.advance(expectedLimit - 2000);
+  assert.equal(h.app.running(), true); assert.equal(h.finishes.length, 0);
+  await h.advance(10_000);
+  assert.equal(h.finishes.length, 1);
+  assert.match(h.finishes[0].message, /Results did not finish loading/u);
+  assert.doesNotMatch(h.finishes[0].message, /last results page/u);
+  const elapsed = h.statuses.at(-1).time - loadingStartedAt;
+  assert.ok(elapsed > expectedLimit && elapsed < expectedLimit + 5000, `loader remained bounded at ${elapsed}ms`);
+  assert.equal(h.captures.length, 0);
+  assert.equal(h.app.running(), false); assert.equal(h.timers.size, 0);
+});
+
+for (const [status, field] of [["inserted", "saved"], ["researching", "researching"], ["skipped", "skipped"]])
+  test(`accepted ${status} captures update counts before the optional return hook and continue once per job`, async () => {
+    const h = harness([[row(1), row(2)]], { failure: { ok: true, result: { status } } });
+    const originalStatus = h.adapter.status, hooks = [];
+    let currentState;
+    h.adapter.status = (message, state, finished) => { currentState = state; originalStatus(message, state, finished); };
+    h.adapter.afterCapture = async (job, runId) => {
+      hooks.push({ jobId: job.jobId, runId, captures: h.captures.length, counts: structuredClone(currentState.counts) });
+    };
+    await h.advance(300_000);
+    assert.deepEqual(hooks.map(({ jobId, runId, captures }) => ({ jobId, runId, captures })), [
+      { jobId: "1", runId: "run-1", captures: 1 }, { jobId: "2", runId: "run-1", captures: 2 }
+    ]);
+    for (let index = 0; index < hooks.length; index++) {
+      const expected = { saved: 0, researching: 0, skipped: 0 }; expected[field] = index + 1;
+      assert.deepEqual(hooks[index].counts, expected);
+    }
+    assert.deepEqual(h.captures.map(capture => capture.job.jobId), ["1", "2"]);
+    assert.deepEqual(h.finishes[0].state.visited, ["1", "2"]);
+    assert.equal(h.finishes[0].state.counts[field], 2);
+    assert.match(h.finishes[0].message, /last results page/u);
+  });
+
+for (const response of [
+  { ok: false, error: { code: "TRACKER_SAVE_UNCONFIRMED", message: "The save is unconfirmed." } },
+  { ok: true, result: { status: "unknown-result" } }
+]) test(`an ${response.ok ? "invalid successful" : "unconfirmed"} capture response never invokes the return hook or retries`, async () => {
+  const h = harness([[row(1), row(2)]], { failure: response });
+  let hooks = 0;
+  h.adapter.afterCapture = async () => { hooks++; };
+  await h.advance(300_000);
+  assert.equal(hooks, 0); assert.equal(h.captures.length, 1);
+  assert.deepEqual(h.actions.filter(action => action.type === "select").map(action => action.id), ["1"]);
+  assert.deepEqual(h.finishes[0].state.counts, { saved: 0, researching: 0, skipped: 0 });
+  assert.deepEqual(h.finishes[0].state.visited, ["1"]);
+  assert.doesNotMatch(h.finishes[0].message, /last results page/u);
+  assert.equal(h.app.running(), false);
+});
+
+test("a return-hook failure preserves the accepted capture count and claimed job without retrying or selecting the next job", async () => {
+  const h = harness([[row(1, { easy: true }), row(2)]]), finalCheckpoints = [];
+  let hooks = 0;
+  h.adapter.afterCapture = async () => { hooks++; throw new Error("The verified results did not restore."); };
+  const originalCheckpoint = h.adapter.checkpoint;
+  h.adapter.checkpoint = async (state, options) => {
+    finalCheckpoints.push({ state: structuredClone(state), options: structuredClone(options) });
+    await originalCheckpoint(state);
+  };
+  await h.advance(300_000);
+  assert.equal(hooks, 1); assert.equal(h.captures.length, 1);
+  assert.deepEqual(h.actions.filter(action => action.type === "select").map(action => action.id), ["1"]);
+  assert.equal(h.finishes.length, 1);
+  assert.equal(h.finishes[0].message, "The verified results did not restore.");
+  assert.deepEqual(h.finishes[0].state.counts, { saved: 0, researching: 1, skipped: 0 });
+  assert.deepEqual(h.finishes[0].state.visited, ["1"]);
+  assert.deepEqual(finalCheckpoints.at(-1).options, { finalizing: true });
+  assert.deepEqual(finalCheckpoints.at(-1).state.counts, { saved: 0, researching: 1, skipped: 0 });
+  assert.deepEqual(finalCheckpoints.at(-1).state.visited, ["1"]);
+  assert.equal(h.app.running(), false); assert.equal(h.timers.size, 0);
+});
+
+for (const ending of ["finish", "Stop", "search change"]) test(`the last checkpoint is marked finalizing on ${ending} while active progress checkpoints remain ordinary`, async () => {
+  const h = harness([[row(1)]], { workerLag: 0 }), checkpoints = [];
+  const originalCheckpoint = h.adapter.checkpoint;
+  h.adapter.checkpoint = async (state, options) => {
+    checkpoints.push({ state: structuredClone(state), options: structuredClone(options) });
+    await originalCheckpoint(state);
+  };
+  if (ending !== "finish") {
+    await h.advance(5000);
+    if (ending === "Stop") h.app.stop("Stopped before finalization."); else h.changeSearch();
+  }
+  await h.advance(300_000);
+  assert.equal(h.finishes.length, 1);
+  assert.deepEqual(checkpoints.at(-1).options, { finalizing: true });
+  assert.ok(checkpoints.slice(0, -1).every(checkpoint => checkpoint.options?.finalizing !== true));
+  if (ending === "finish") assert.ok(checkpoints.length > 1, "normal bottom progress is checkpointed before finalization");
+  else assert.doesNotMatch(h.finishes[0].message, /last results page/u);
+  assert.equal(h.app.running(), false); assert.equal(h.timers.size, 0);
 });

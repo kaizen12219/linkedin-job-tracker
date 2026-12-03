@@ -19,10 +19,16 @@
       <div class="scroll-content">
         <section class="connection">
           <p id="connectionStatus" role="status">Checking folder access…</p>
-          <button id="folderSettings" class="secondary" type="button">Folder settings</button>
-          <button id="refreshConnection" class="secondary" type="button">Refresh</button>
+          <p id="collectionOutcome" role="status" hidden></p>
+          <div class="connection-actions">
+            <button id="folderSettings" class="secondary" type="button">Folder settings</button>
+            <button id="refreshConnection" class="secondary" type="button">Refresh</button>
+          </div>
         </section>
         <section class="fields" aria-label="AI research settings">
+          <p id="researchAuthStatus" role="status">Checking research sign-in…</p>
+          <button id="signInResearch" class="secondary" type="button" aria-describedby="researchAuthStatus researchAuthHelp">Sign in with ChatGPT</button>
+          <p id="researchAuthHelp">Sign in connects research automatically and opens a secure browser page. Your models load when sign-in completes.</p>
           <label>
             <span>AI research model</span>
             <select id="researchModel" aria-describedby="researchModelStatus researchModelHelp" disabled>

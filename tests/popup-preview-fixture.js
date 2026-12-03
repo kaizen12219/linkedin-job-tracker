@@ -9,6 +9,11 @@ const fixtureModels = [
   { id: "gpt-6-luna", name: "GPT-6-Luna", reasoningEfforts: ["low", "medium", "high", "xhigh", "max"], defaultReasoningEffort: "medium" }
 ];
 let fixtureResearchOnline = !["models-offline", "offline"].includes(fixtureMode);
+let fixtureResearchAuth = fixtureMode === "signed-out" ? "signed_out" : "signed_in";
+const fixtureCollectionOutcomes = fixtureMode === "long-outcome" ? [
+  { sourceSite: "linkedin", reason: "Finished — reached the last results page." },
+  { sourceSite: "jobright", reason: "The Jobright results did not return within 90 seconds after closing details. Job collection stopped. Detail route: true; collapsed list: false; committed filters: true; results link used: false; preclose link observed: true; preclose filter proof intact: true; prior results link observed: true; prior results filter proof intact: true." }
+] : [];
 const fixtureJob = { company: "Example Systems", title: "Senior Software Engineer", description: "Build reliable tools for distributed teams.\n\nResponsibilities\n" + "Work with the product team to improve the experience.\n".repeat(35), applyUrl: "https://jobs.example.test/engineer" };
 window.chrome = {
   runtime: { sendMessage: async (message) => {
@@ -17,13 +22,19 @@ window.chrome = {
       connection: fixtureMode === "unconfigured" ? "unconfigured" : fixtureMode === "offline" ? "offline" : "connected",
       sheetUrl: "https://docs.google.com/spreadsheets/d/1abcdefghijklmnopqrstuvwxyzABCDE/edit#gid=123",
       sheetGid: 123,
-      sheetTitle: "Jobs",
+      sheetTitle: fixtureMode === "long-outcome" ? "ApplicantAlly_data_folder_with_a_long_name_that_should_wrap_without_displacing_the_buttons" : "Jobs",
+      collectionOutcomes: fixtureCollectionOutcomes,
       profileOptions: { profiles: ["sample-profile-a", "sample-profile-b"] }
     } };
     if (message.type === "KAI_TRACKER_CONFIGURE") return { ok: true, result: { configured: true, connection: "connected", sheetTitle: "Jobs", sheetGid: 123 } };
     if (message.type === "KAI_TRACKER_CLEAR_CONFIG") return { ok: true, result: { configured: false, connection: "unconfigured" } };
     if (message.type === "KAI_TRACKER_BANNED_GET") return { ok: true, result: { companies: [] } };
     if (message.type === "KAI_TRACKER_BANNED_SET") return { ok: true, result: { companies: message.companies || [] } };
+    if (message.type === "KAI_TRACKER_RESEARCH_AUTH") return { ok: true, result: { state: fixtureResearchAuth } };
+    if (message.type === "KAI_TRACKER_RESEARCH_SIGN_IN") {
+      fixtureResearchAuth = "pending";
+      return { ok: true, result: { state: fixtureResearchAuth } };
+    }
     if (message.type === "KAI_TRACKER_RESEARCH_START") {
       const alreadyRunning = fixtureResearchOnline;
       fixtureResearchOnline = true;
@@ -31,6 +42,8 @@ window.chrome = {
     }
     if (["KAI_TRACKER_RESEARCH_MODELS", "KAI_TRACKER_RESEARCH_MODEL_SET", "KAI_TRACKER_RESEARCH_EFFORT_SET"].includes(message.type)) {
       if (!fixtureResearchOnline) return { ok: false, error: { code: "RESEARCH_UNAVAILABLE", message: "The research worker is unavailable. Click Start / reconnect research to load the AI models." } };
+      if (fixtureResearchAuth !== "signed_in") return { ok: false, error: { code: "RESEARCH_SIGN_IN_REQUIRED", status: 401,
+        message: "Sign in with ChatGPT to load your models." } };
       if (message.type === "KAI_TRACKER_RESEARCH_MODEL_SET") {
         fixtureResearchModel = message.model;
         if (fixtureResearchEffort && !fixtureModels.find(model => model.id === (fixtureResearchModel || "gpt-6.1-sol"))?.reasoningEfforts.includes(fixtureResearchEffort)) fixtureResearchEffort = "";

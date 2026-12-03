@@ -1,6 +1,11 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const { Readable } = require("node:stream");
+const fs = require("node:fs/promises");
+const os = require("node:os");
+const path = require("node:path");
+const { spawn, execFile } = require("node:child_process");
+const { promisify } = require("node:util");
 const { handleRequest, createController, readMessage, encodeMessage, ORIGIN } = require("../native/research-host.cjs");
 
 test("native recovery frames fragmented UTF-8 requests and rejects oversized or malformed input", async () => {
@@ -38,4 +43,46 @@ test("a port conflict is actionable and cannot authorize launching or stopping a
   const controller = createController({}, { probe: async () => "conflict", launch: async () => { launches++; } });
   await assert.rejects(controller.start(), error => error.code === "RESEARCH_PORT_CONFLICT");
   assert.equal(launches, 0);
+});
+
+test("installed native launcher survives removal of the original application runtime", { skip: process.platform !== "win32", timeout: 30000 }, async t => {
+  const temporary = await fs.mkdtemp(path.join(os.tmpdir(), "tracker recovery "));
+  t.after(() => fs.rm(temporary, { recursive: true, force: true }));
+  const originalRuntime = path.join(temporary, "temporary app runtime", "node.exe");
+  const workerRoot = path.join(temporary, "worker");
+  const installRoot = path.join(temporary, "installed helper");
+  await fs.mkdir(path.dirname(originalRuntime), { recursive: true });
+  await fs.mkdir(workerRoot);
+  try { await fs.link(process.execPath, originalRuntime); }
+  catch { await fs.copyFile(process.execPath, originalRuntime); }
+  await Promise.all(["server.js", "job-research.js"].map(name => fs.writeFile(path.join(workerRoot, name), "")));
+  const powershell = path.join(process.env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+  const installer = path.resolve(__dirname, "../scripts/install-research-helper.ps1");
+  const args = ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", installer,
+    "-BuilderRoot", workerRoot, "-NodePath", originalRuntime, "-InstallRoot", installRoot, "-SkipRegistration"];
+  await promisify(execFile)(powershell, args, { windowsHide: true, timeout: 15000 });
+  const configuration = JSON.parse(await fs.readFile(path.join(installRoot, "config.json"), "utf8"));
+  assert.notEqual(configuration.nodeExecutable, originalRuntime);
+  assert.equal(path.relative(installRoot, configuration.nodeExecutable).startsWith(`runtime${path.sep}`), true);
+  assert.equal((await fs.stat(configuration.nodeExecutable)).size, (await fs.stat(originalRuntime)).size);
+  // Reinstalling the same runtime is safe while its owned executable exists.
+  await promisify(execFile)(powershell, args, { windowsHide: true, timeout: 15000 });
+  assert.equal(JSON.parse(await fs.readFile(path.join(installRoot, "config.json"), "utf8")).nodeExecutable, configuration.nodeExecutable);
+  await fs.unlink(originalRuntime);
+  const launcher = path.join(installRoot, "research-host.cmd");
+  const reply = await new Promise((resolve, reject) => {
+    const child = spawn(process.env.ComSpec || "cmd.exe", ["/d", "/s", "/c", `""${launcher}" "${ORIGIN}""`],
+      { windowsHide: true, windowsVerbatimArguments: true, stdio: ["pipe", "pipe", "pipe"] });
+    const chunks = [], errors = [];
+    const timeout = setTimeout(() => { child.kill(); reject(new Error("Installed native launcher timed out.")); }, 10000);
+    child.stdout.on("data", chunk => chunks.push(chunk));
+    child.stderr.on("data", chunk => errors.push(chunk));
+    child.on("error", reject);
+    child.on("close", code => { clearTimeout(timeout); code === 0 ? resolve(Buffer.concat(chunks)) : reject(new Error(Buffer.concat(errors).toString("utf8"))); });
+    child.stdin.on("error", reject);
+    child.stdin.end(encodeMessage({ action: "status" }));
+  });
+  assert.equal(reply.readUInt32LE(0), reply.length - 4, "native stdout contains exactly one framed JSON response");
+  const result = JSON.parse(reply.subarray(4).toString("utf8"));
+  assert.ok((result.ok === true && ["stopped", "ready"].includes(result.status)) || result.error?.code === "RESEARCH_PORT_CONFLICT");
 });

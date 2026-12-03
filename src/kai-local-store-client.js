@@ -7,6 +7,33 @@
   const nonBlockingStatuses = new Set(['trashed', 'deleted', 'restricted', 'clearance', 'location restriction', 'location-restriction',
     'on-site', 'onsite', 'language', 'not applicable', 'not-applicable']);
   const blocksCompany = job => !job.trashMarked && !nonBlockingStatuses.has(companyKey(job.status));
+  const factText = value => typeof value === 'string' ? normalize(value).slice(0, 2000) : '';
+  function profileFacts(snapshot) {
+    const facts = [];
+    for (const [index, entry] of (Array.isArray(snapshot.jobs) ? snapshot.jobs : []).entries()) {
+      if (!entry || typeof entry !== 'object') continue;
+      const company = factText(entry.company), title = factText(entry.title), dateRange = factText(entry.dateRange);
+      const description = [entry.description, ...(Array.isArray(entry.bullets) ? entry.bullets : [])]
+        .filter(value => typeof value === 'string').map(normalize).filter(Boolean).join('\n').slice(0, 4000);
+      if (company || title || dateRange || description) facts.push({ id: `work:${index}`, type: 'employment', company, title, dateRange,
+        ...(description ? { description } : {}) });
+    }
+    for (const [index, entry] of (Array.isArray(snapshot.education) ? snapshot.education : []).entries()) {
+      if (!entry || typeof entry !== 'object') continue;
+      const degree = factText(entry.degree), institution = factText(entry.institution);
+      if (degree || institution) facts.push({ id: `education:${index}`, type: 'education', degree, institution });
+    }
+    for (const [index, entry] of (Array.isArray(snapshot.skills) ? snapshot.skills : []).entries()) {
+      const name = factText(typeof entry === 'string' ? entry : entry?.name);
+      if (name) facts.push({ id: `skill:${index}`, type: 'skill', name });
+    }
+    for (const [index, entry] of (Array.isArray(snapshot.certifications) ? snapshot.certifications : []).entries()) {
+      const name = factText(typeof entry === 'string' ? entry : entry?.name ?? entry?.title), issuer = factText(entry?.issuer);
+      if (name) facts.push({ id: `certification:${index}`, type: 'certification', name, issuer });
+    }
+    if (facts.length > 200) throw fail('The saved profile contains too many facts for this research request.', 'PROFILE_CONTEXT_UNAVAILABLE');
+    return facts;
+  }
   function create({ folderAccess = ApplicantAllyFolder, cryptoImpl = crypto, locks = navigator.locks, storage = globalThis.chrome?.storage.local } = {}) {
     let tail = Promise.resolve();
     let reportTail = Promise.resolve();
@@ -24,18 +51,70 @@
         return { ...result, jobs };
       } catch (error) { throw fail('The ApplicantAlly folder needs attention: ' + error.message, 'INVALID_FILE_STORE'); }
     }
-    async function optionsAt(folder) {
+    async function enabledProfilesAt(folder) {
       const library = await folder.directory.getDirectoryHandle('profile-library');
       // settings.json is authoritative; registry.json supports older app folders.
       let registry;
       try { registry = await folderAccess.readJson(library, 'settings.json'); }
       catch (error) { if (error.name !== 'NotFoundError') throw error; registry = await folderAccess.readJson(library, 'registry.json'); }
       if (registry.version !== 1 || !Array.isArray(registry.profiles)) throw fail('The profile registry is invalid.', 'INVALID_FILE_STORE');
+      if (registry.profiles.some(profile => !profile || typeof profile !== 'object' || Array.isArray(profile)))
+        throw fail('The profile registry contains invalid profiles.', 'INVALID_FILE_STORE');
       const active = registry.profiles.filter(profile => profile.enabled !== false);
-      if (active.some(profile => !profile.key || !profile.label) || new Set(active.map(profile => profile.key)).size !== active.length)
+      if (active.some(profile => typeof profile.key !== 'string' || !profile.key.trim() || profile.key.length > 200 ||
+          typeof profile.label !== 'string' || !profile.label.trim() || profile.label.length > 200) || new Set(active.map(profile => profile.key)).size !== active.length)
         throw fail('The profile registry contains invalid or duplicate profiles.', 'INVALID_FILE_STORE');
+      return { library, active };
+    }
+    async function optionsAt(folder) {
+      const { active } = await enabledProfilesAt(folder);
       return { profiles: active.map(profile => profile.key), profileLabels: Object.fromEntries(active.map(profile => [profile.key, profile.label])),
         statuses: ['added', 'validated', 'tailored', 'applied', 'interviewed', 'trashed'] };
+    }
+    // Load factual evidence only when automatic profile research asks for it.
+    // Ordinary status/options and non-US capture retain their existing behavior.
+    async function getProfileCandidates() {
+      const folder = await workspace();
+      let enabled;
+      try { enabled = await enabledProfilesAt(folder); }
+      catch { throw fail('The enabled registered profiles could not be read from ApplicantAlly.', 'PROFILE_CONTEXT_UNAVAILABLE'); }
+      const candidates = [], unavailable = [];
+      for (const entry of enabled.active) {
+        const identity = { profileId: entry.key, label: entry.label };
+        try {
+          if (typeof entry.key !== 'string' || typeof entry.label !== 'string' ||
+              !/^[a-f0-9]{64}$/u.test(entry.revision || ''))
+            throw fail('The registered profile has no valid saved revision.', 'PROFILE_CONTEXT_UNAVAILABLE');
+          const snapshots = await enabled.library.getDirectoryHandle('snapshots');
+          let file;
+          try { file = await (await snapshots.getFileHandle(entry.revision + '.json')).getFile(); }
+          catch { throw fail('The registered profile’s saved revision is missing or unreadable.', 'PROFILE_CONTEXT_UNAVAILABLE'); }
+          if (file.size > 1000000) throw fail('The saved profile revision exceeds the research size limit.', 'PROFILE_CONTEXT_UNAVAILABLE');
+          const raw = await file.text();
+          const bytes = typeof file.arrayBuffer === 'function' ? await file.arrayBuffer() : new TextEncoder().encode(raw);
+          const digest = await cryptoImpl.subtle.digest('SHA-256', bytes);
+          const revision = [...new Uint8Array(digest)].map(byte => byte.toString(16).padStart(2, '0')).join('');
+          if (revision !== entry.revision) throw fail('The saved profile revision does not match its registered fingerprint.', 'PROFILE_CONTEXT_UNAVAILABLE');
+          let snapshot;
+          try { snapshot = JSON.parse(raw); }
+          catch { throw fail('The saved profile revision is not valid JSON.', 'PROFILE_CONTEXT_UNAVAILABLE'); }
+          if (!snapshot || typeof snapshot !== 'object' || Array.isArray(snapshot) || snapshot.id !== (entry.profileId || entry.key))
+            throw fail('The saved profile identity does not match the registered profile.', 'PROFILE_CONTEXT_UNAVAILABLE');
+          const facts = profileFacts(snapshot);
+          if (!facts.length) throw fail('The saved profile contains no documented work, education, skills or certifications.', 'PROFILE_CONTEXT_UNAVAILABLE');
+          candidates.push({ ...identity, revision, facts });
+        } catch (error) {
+          unavailable.push({ ...identity, reason: error.code === 'PROFILE_CONTEXT_UNAVAILABLE' ? error.message
+            : 'The registered profile’s saved facts could not be verified.' });
+        }
+      }
+      // A profile can be disabled or replaced while its snapshot is loading.
+      // Do not freeze a context from a mixture of old and new library settings.
+      const current = await enabledProfilesAt(folder);
+      const revisionState = active => active.map(p => [p.key, p.label, p.profileId || p.key, p.revision]);
+      if (JSON.stringify(revisionState(current.active)) !== JSON.stringify(revisionState(enabled.active)))
+        throw fail('The registered profiles changed while their facts were loading. Retry this capture.', 'PROFILE_CONTEXT_UNAVAILABLE');
+      return { candidates, unavailable };
     }
     async function recordsAt(folder, { includeDeleted = false } = {}) {
       const records = [];
@@ -142,7 +221,7 @@
       const run = () => locks?.request ? locks.request('applicantally-failure-report-save', save) : save();
       const result = reportTail.then(run, run); reportTail = result.catch(() => {}); return result;
     }
-    return Object.freeze({ init, configure, clearConfiguration, getOptions, lookupDuplicate, getCompanies, saveJob, saveFailureReport, getStatus });
+    return Object.freeze({ init, configure, clearConfiguration, getOptions, getProfileCandidates, lookupDuplicate, getCompanies, saveJob, saveFailureReport, getStatus });
   }
   root.KaiLocalStoreClient = Object.freeze({ create });
 })(globalThis);

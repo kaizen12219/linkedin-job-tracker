@@ -1,0 +1,13 @@
+diff --git a/lib/profile-routing.cjs b/lib/profile-routing.cjs
+index 1b16375..58b0791 100644
+--- a/lib/profile-routing.cjs
++++ b/lib/profile-routing.cjs
+@@ -90,7 +90,7 @@
+   function quotedYears(evidence) {
+     const number = String.raw`(?:\d+(?:\.\d+)?|${Object.keys(YEAR_WORDS).join("|")})`;
+     const parenthetical = String.raw`(?:\s*\(\s*\d+\s*\))?`;
+-    const pattern = new RegExp(String.raw`\b(${number})${parenthetical}(?:\s*[-–—�]\s*${number}${parenthetical}|\s+(?:to|bis(?:\s+zu)?|und)\s+${number}${parenthetical})?(?:\s*\+|\s+(?:or\s+more|oder\s+mehr))?\s*(?:years?|yrs?|jahr(?:e[ns]?)?)\b`, "giu");
++    const pattern = new RegExp(String.raw`\b(${number})${parenthetical}(?:\s*[-–—�]\s*${number}${parenthetical}|\s+(?:to|bis(?:\s+zu)?|und)\s+${number}${parenthetical})?(?:\s*\+|\s+(?:plus|or\s+more|oder\s+mehr))?\s*(?:years?|yrs?|jahr(?:e[ns]?)?)\b`, "giu");
+     return [...text(evidence).matchAll(pattern)].map((match) => YEAR_WORDS[match[1].toLowerCase()] ?? Number(match[1]));
+   }
+   function verifiedExperience(job, value) {

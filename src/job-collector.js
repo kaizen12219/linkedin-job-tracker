@@ -112,7 +112,7 @@
         prepareDetails(run, record);
         return null;
       }
-      if (!descriptionIsCurrent(job, previous)) {
+      if (!descriptionIsCurrent(job, previous) && adapter.descriptionVerified?.(job, record) !== true) {
         run.detailFailure = "The selected job still shows the previous job's description; waiting for its own description to load.";
         prepareDetails(run, record);
         return null;
@@ -252,9 +252,11 @@
       if (!check(run)) return;
       if (!ready) {
         run.state.counts.skipped++;
-        const limit = reviewLimitReached || now() >= jobDeadline ? " The 180-second verification and review limit was reached." : " The description did not become ready within the 90-second readiness window.";
+        const limit = reviewLimitReached || now() >= jobDeadline ? " The 180-second verification and review limit was reached." : " Verification timed out after 90 seconds (90-second readiness window).";
         const failure = run.detailFailure === stabilityFailure && diagnostics.lastReviewFailure ? diagnostics.lastReviewFailure : run.detailFailure;
-        const reason = (failure || "The selected job details could not be verified.") + limit;
+        const reason = failure === "The selected job's description is not readable yet." && !reviewLimitReached && now() < jobDeadline
+          ? "The selected job description did not finish loading within 90 seconds (90-second readiness window)."
+          : (failure || "The selected job details could not be verified.") + limit;
         await notSaved(run, record, "DETAILS_NOT_CONFIRMED", reviewFailureReason(reason, diagnostics, reviewLimitReached || now() >= jobDeadline), reviewedJob);
         return;
       }
@@ -269,6 +271,7 @@
       else if (status === "researching") run.state.counts.researching++;
       else if (status === "skipped") run.state.counts.skipped++;
       else throw new Error("The save could not be confirmed. Job collection stopped.");
+      if (typeof adapter.afterCapture === "function") await adapter.afterCapture(job, run.state.id);
       if (check(run)) adapter.status(status === "researching" ? `Research queued for ${job.company}.` : status === "inserted"
         ? `Saved ${job.company}.` : `Skipped ${job.company}.`, run.state);
     }
@@ -278,7 +281,7 @@
         if (!await pause(run, actionDelay())) return;
         await adapter.top();
         let lastPage = run.state.pages?.at(-1) || "", bottomChecks = 0;
-        let loadingWait = 0;
+        let loadingSince = null, loadingLimit = 30_000;
         while (check(run)) {
           if (!await pause(run, actionDelay())) break;
           const records = adapter.cards();
@@ -288,17 +291,24 @@
             // details load. There is no automatic retry of an uncertain write.
             run.visited.add(record.id);
             await collect(run, record);
-            bottomChecks = 0; loadingWait = 0;
+            bottomChecks = 0; loadingSince = null; loadingLimit = 30_000;
             continue;
           }
           const more = await adapter.more();
           if (more === "loading") {
-            loadingWait += 1250;
-            if (loadingWait > 30_000) throw new Error("Results did not finish loading. Job collection stopped.");
+            loadingSince ??= now();
+            const requestedLimit = typeof adapter.loadingTimeoutMs === "function" ? adapter.loadingTimeoutMs() : 30_000;
+            // Infinite feeds can explicitly keep a pending site loader alive.
+            // Each wait remains short and cancellable; finite-page adapters
+            // retain the bounded default instead of inheriting this policy.
+            loadingLimit = requestedLimit === Infinity ? Infinity : Math.max(loadingLimit,
+              Number.isFinite(requestedLimit) ? Math.max(30_000, Math.min(120_000, requestedLimit)) : 30_000);
+            if (now() - loadingSince > loadingLimit)
+              throw new Error("Results did not finish loading. Job collection stopped.");
             if (!await pause(run, 1250)) break;
             continue;
           }
-          loadingWait = 0;
+          loadingSince = null; loadingLimit = 30_000;
           if (more === "scrolled") { bottomChecks = 0; continue; }
           // Give lazy-loaded results two settled bottom observations before
           // choosing Next or declaring the end of the search.
@@ -310,12 +320,22 @@
           }
           await checkpoint(run);
           if (!check(run)) break;
+          // A lazy batch can arrive while its checkpoint is being persisted.
+          // Do not use those unvisited cards as the baseline for a quiet end.
+          if (adapter.cards().some(item => item.id && !run.visited.has(item.id))) {
+            bottomChecks = 0; loadingSince = null; loadingLimit = 30_000; continue;
+          }
           const next = adapter.next();
           if (!next) {
             if (typeof adapter.confirmEnd === "function") {
               const confirmed = await adapter.confirmEnd();
               if (!check(run)) break;
-              if (!confirmed) { bottomChecks = 0; loadingWait = 0; continue; }
+              if (!confirmed) { bottomChecks = 0; loadingSince = null; loadingLimit = 30_000; continue; }
+            }
+            // Confirmation itself is asynchronous; check its final snapshot
+            // against the run's visited IDs before honoring a finished result.
+            if (adapter.cards().some(item => item.id && !run.visited.has(item.id))) {
+              bottomChecks = 0; loadingSince = null; loadingLimit = 30_000; continue;
             }
             break;
           }
@@ -345,14 +365,14 @@
         run.stopped = true;
         for (const wait of run.waits) wait.cancel();
         run.waits.clear();
-        try { await checkpoint(run); } catch { /* Do not retry Sheet writes. */ }
+        try { await checkpoint(run, { finalizing: true }); } catch { /* Do not retry Sheet writes. */ }
         try { await adapter.finished(run.state.id, message, run.state); } catch { /* Local Stop remains effective. */ }
         if (current === run) { current = null; adapter.status(message, run.state, true); }
       }
     }
-    async function checkpoint(run) {
+    async function checkpoint(run, options = {}) {
       run.state.visited = [...run.visited]; run.state.pages = [...run.pages];
-      await adapter.checkpoint(run.state);
+      await adapter.checkpoint(run.state, options);
     }
     function start(state) {
       if (current) return false;

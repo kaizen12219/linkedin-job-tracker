@@ -4,7 +4,7 @@ const vm = require('node:vm');
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const os = require('node:os');
-const { webcrypto, randomUUID } = require('node:crypto');
+const { webcrypto, randomUUID, createHash } = require('node:crypto');
 
 function notFound(error) { if (error.code === 'ENOENT') error.name = 'NotFoundError'; throw error; }
 function directoryHandle(directory) {
@@ -14,14 +14,17 @@ function directoryHandle(directory) {
       const target = path.join(directory, name);
       if (create) await fs.writeFile(target, '', { flag: 'wx' }).catch(error => { if (error.code !== 'EEXIST') throw error; });
       await fs.stat(target).catch(notFound);
-      return { kind: 'file', getFile: async () => ({ text: () => fs.readFile(target, 'utf8') }),
+      return { kind: 'file', getFile: async () => {
+        const data = await fs.readFile(target);
+        return { size: data.length, text: async () => data.toString('utf8'), arrayBuffer: async () => Uint8Array.from(data).buffer };
+      },
         async createWritable() { let raw; return { write: async value => { raw = value; }, abort: async () => {},
           close: async () => { const temporary = target + '.' + randomUUID() + '.tmp'; await fs.writeFile(temporary, raw); await fs.rename(temporary, target); } }; } };
     },
     async *entries() { for (const entry of await fs.readdir(directory, { withFileTypes: true })) if (entry.isFile()) yield [entry.name, await this.getFileHandle(entry.name)]; }
   };
 }
-async function fixture(t) {
+async function fixture(t, { cryptoImpl = webcrypto } = {}) {
   const temporary = await fs.mkdtemp(path.join(os.tmpdir(), 'tracker-file-client-'));
   t.after(() => { assert.equal(path.dirname(temporary), os.tmpdir()); return fs.rm(temporary, { recursive: true, force: true }); });
   const runtime = path.join(temporary, 'data', 'workspace'), jobs = path.join(runtime, 'job-primary', 'applicantally-1', 'jobs'), library = path.join(runtime, 'profile-library');
@@ -37,7 +40,7 @@ async function fixture(t) {
   let granted = true, selected = handle;
   handle.queryPermission = async () => granted ? 'granted' : 'prompt';
   const folderAccess = { read: async () => selected, clear: async () => { selected = null; }, resolve: context.ApplicantAllyFolder.resolve, readJson: context.ApplicantAllyFolder.readJson };
-  const client = context.KaiLocalStoreClient.create({ folderAccess, cryptoImpl: webcrypto, storage });
+  const client = context.KaiLocalStoreClient.create({ folderAccess, cryptoImpl, storage });
   return { client, jobs, runtime, library, settings, deny: () => { granted = false; }, restore: () => { granted = true; },
     async record(name, job, deleted = false) { await fs.writeFile(path.join(jobs, name), JSON.stringify({ version: 1, kind: 'job', deleted, job })); } };
 }
@@ -52,6 +55,107 @@ test('tracker reads app-folder profiles and saves files with ApplicantAlly close
   const saved = JSON.parse(await fs.readFile(path.join(f.jobs, `capture-${requestId}.json`), 'utf8'));
   assert.equal(saved.job.profile, 'jose'); assert.equal(saved.job.status, 'added'); assert.equal(saved.job.addedBy, 'Job Tracker');
   assert.equal(saved.job.captureRequestId, requestId); assert.equal(saved.kind, 'capture');
+});
+
+async function registeredSnapshots(f, profiles) {
+  const snapshots = path.join(f.library, 'snapshots');
+  await fs.mkdir(snapshots, { recursive: true });
+  const registered = [];
+  for (const { key, label = key, enabled = true, snapshot, revision, raw: suppliedRaw } of profiles) {
+    const raw = suppliedRaw ?? JSON.stringify(snapshot);
+    const fingerprint = revision ?? createHash('sha256').update(raw).digest('hex');
+    if (snapshot !== undefined || suppliedRaw !== undefined) await fs.writeFile(path.join(snapshots, fingerprint + '.json'), raw);
+    registered.push({ key, profileId: key, label, enabled, revision: fingerprint });
+  }
+  await fs.writeFile(path.join(f.library, 'settings.json'), JSON.stringify({ version: 1, profiles: registered }));
+  return registered;
+}
+
+test('automatic profile facts use enabled registered revisions and an explicit fact allowlist', async t => {
+  const f = await fixture(t);
+  await registeredSnapshots(f, [
+    { key: 'new-engineer', label: 'New Engineer', snapshot: { id: 'new-engineer', name: 'Private Legal Name',
+      contact: { email: 'private@example.test', phone: '555-555-1234', address: 'Private street' }, birthDate: '1990-01-01',
+      jobs: [{ company: 'Documented Employer', title: 'Engineer', dateRange: 'January 2021 - Present',
+        description: 'Build documented application services.', bullets: ['Operate documented production systems.', { contact: 'Private embedded object' }],
+        location: 'Private work location', internalNote: 'Never send this' }],
+      education: [{ degree: 'BSc Computer Science', institution: 'Documented School', date: '2015 - 2019', location: 'Private education location' }],
+      skills: ['SQL', { name: 'Python', hidden: 'Private skill note' }], certifications: [{ name: 'Documented Certificate', issuer: 'Documented Issuer', credentialId: 'Private credential' }] } },
+    { key: 'disabled-engineer', enabled: false, revision: 'a'.repeat(64) },
+  ]);
+  const result = JSON.parse(JSON.stringify(await f.client.getProfileCandidates()));
+  assert.equal(result.unavailable.length, 0); assert.equal(result.candidates.length, 1);
+  assert.equal(result.candidates[0].profileId, 'new-engineer');
+  assert.match(result.candidates[0].revision, /^[a-f0-9]{64}$/u);
+  assert.deepEqual(result.candidates[0].facts, [
+    { id: 'work:0', type: 'employment', company: 'Documented Employer', title: 'Engineer', dateRange: 'January 2021 - Present',
+      description: 'Build documented application services.\nOperate documented production systems.' },
+    { id: 'education:0', type: 'education', degree: 'BSc Computer Science', institution: 'Documented School' },
+    { id: 'skill:0', type: 'skill', name: 'SQL' }, { id: 'skill:1', type: 'skill', name: 'Python' },
+    { id: 'certification:0', type: 'certification', name: 'Documented Certificate', issuer: 'Documented Issuer' },
+  ]);
+  assert.doesNotMatch(JSON.stringify(result), /Private|private@example|555-555|birthDate|location|credentialId|contact/u);
+});
+
+test('documented work descriptions are bounded and generic objects never become profile facts', async t => {
+  const f = await fixture(t);
+  await registeredSnapshots(f, [
+    { key: 'documented', snapshot: { id: 'documented', jobs: [
+      { title: 'Engineer', description: 'Documented duty '.repeat(400), bullets: ['Additional documented duty.'] },
+      { title: 'Engineer', description: { contact: 'Private object' }, bullets: [null, { contact: 'Private object' }, 'Explicit duty only.'] },
+    ] } },
+    { key: 'too-many', snapshot: { id: 'too-many', jobs: Array.from({ length: 201 }, () => ({ title: 'Engineer' })) } },
+  ]);
+  const result = JSON.parse(JSON.stringify(await f.client.getProfileCandidates()));
+  assert.equal(result.candidates.length, 1);
+  assert.equal(result.candidates[0].facts[0].description.length, 4000);
+  assert.equal(result.candidates[0].facts[1].description, 'Explicit duty only.');
+  assert.doesNotMatch(JSON.stringify(result.candidates), /Private|contact|\[object Object\]/u);
+  assert.equal(result.unavailable[0].profileId, 'too-many');
+  assert.match(result.unavailable[0].reason, /too many facts/u);
+});
+
+test('missing or unverifiable profile facts are unavailable without substituting another identity', async t => {
+  const f = await fixture(t);
+  await registeredSnapshots(f, [
+    { key: 'valid', snapshot: { id: 'valid', jobs: [{ title: 'Engineer', company: 'Employer without documented skills' }] } },
+    { key: 'missing', revision: 'a'.repeat(64) },
+    { key: 'wrong-identity', snapshot: { id: 'someone-else', jobs: [{ title: 'Engineer' }] } },
+    { key: 'hash-mismatch', snapshot: { id: 'hash-mismatch', jobs: [{ title: 'Engineer' }] }, revision: 'b'.repeat(64) },
+    { key: 'invalid-json', raw: '{not valid JSON' },
+    { key: 'empty', snapshot: { id: 'empty', name: 'Name alone is not work evidence', contact: { email: 'private@example.test' } } },
+  ]);
+  const result = JSON.parse(JSON.stringify(await f.client.getProfileCandidates()));
+  assert.deepEqual(result.candidates.map(p => p.profileId), ['valid']);
+  assert.deepEqual(result.candidates[0].facts, [{ id: 'work:0', type: 'employment', company: 'Employer without documented skills', title: 'Engineer', dateRange: '' }]);
+  assert.deepEqual(result.unavailable.map(p => p.profileId), ['missing', 'wrong-identity', 'hash-mismatch', 'invalid-json', 'empty']);
+  assert.match(result.unavailable.find(p => p.profileId === 'missing').reason, /missing or unreadable/u);
+  assert.match(result.unavailable.find(p => p.profileId === 'wrong-identity').reason, /identity/u);
+  assert.match(result.unavailable.find(p => p.profileId === 'hash-mismatch').reason, /fingerprint/u);
+  assert.match(result.unavailable.find(p => p.profileId === 'invalid-json').reason, /valid JSON/u);
+  assert.match(result.unavailable.find(p => p.profileId === 'empty').reason, /no documented/u);
+  assert.equal((await f.client.getStatus()).connection, 'connected');
+  assert.deepEqual(await fs.readdir(f.jobs), []);
+});
+
+test('ordinary profile options remain available when old registrations lack factual revisions', async t => {
+  const f = await fixture(t);
+  const result = await f.client.getProfileCandidates();
+  assert.equal(result.candidates.length, 0); assert.equal(result.unavailable.length, 4);
+  assert.ok(result.unavailable.every(p => /no valid saved revision/u.test(p.reason)));
+  assert.equal((await f.client.getStatus()).connection, 'connected');
+  assert.deepEqual([...(await f.client.getOptions()).profiles], ['kevin', 'jagjeet', 'michal', 'jose']);
+});
+
+test('profile facts reject a settings change during snapshot verification', async t => {
+  let f, changed = false;
+  const cryptoImpl = { ...webcrypto, subtle: { digest: async (...args) => {
+    if (!changed) { changed = true; await fs.writeFile(path.join(f.library, 'settings.json'), JSON.stringify({ version: 1, profiles: [] })); }
+    return webcrypto.subtle.digest(...args);
+  } } };
+  f = await fixture(t, { cryptoImpl });
+  await registeredSnapshots(f, [{ key: 'candidate', snapshot: { id: 'candidate', jobs: [{ title: 'Engineer', dateRange: '2020 - Present' }] } }]);
+  await assert.rejects(f.client.getProfileCandidates(), error => error.code === 'PROFILE_CONTEXT_UNAVAILABLE' && /changed while/u.test(error.message));
 });
 
 test('a captured destination must match the resolved folder before any job file can be written', async t => {

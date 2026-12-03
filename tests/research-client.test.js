@@ -10,25 +10,55 @@ const job = { company: "Mews", title: "Product Builder - Fintech", description: 
   sourceUrl: "https://www.linkedin.com/jobs/view/123", applyUrl: "https://www.linkedin.com/jobs/view/123", jobId: "123", privateKey: "do-not-send", profile: "do-not-send" };
 const result = { decision: "save", company: job.company, title: job.title, role, application: { url: "https://mews.com/careers/jobs/123", company: job.company, title: job.title, applicationsOpen: true, free: true, evidence: "Open application form observed with submit button." } };
 const modelCatalog = { models: [{ id: "session-model-alpha", name: "Research Alpha" }, { id: "session-model-beta", name: "Research Beta" }], defaultModel: "session-model-alpha" };
+const profileFacts = [
+  { profileId: "kevin", label: "Kevin Lee", revision: "a".repeat(64), facts: [{ id: "work:0", type: "employment", title: "Software Engineer", company: "Software Company", dateRange: "January 2010 - Present" }] },
+  { profileId: "jagjeet", label: "Jagjeet Wani", revision: "b".repeat(64), facts: [{ id: "work:0", type: "employment", title: "Software Engineer", company: "Software Company", dateRange: "January 2022 - Present" }] },
+  { profileId: "miles-m-lacy", label: "Miles Lacy", revision: "c".repeat(64), facts: [{ id: "work:0", type: "employment", title: "Senior Data Engineer", company: "Data Company", dateRange: "January 2008 - Present" }] }
+];
+function profileChoice(profileId, reason = "Closest documented work history to this job's engineering scope.") {
+  const profile = profileFacts.find(value => value.profileId === profileId);
+  return { profileId, profileRevision: profile?.revision ?? null, reason, evidenceFactIds: profile ? ["work:0"] : [] };
+}
+function legacyProfileRouting(record) {
+  record.profileRouting = { version: 1, region: "us", profiles: { kevin: "kevin", jagjeet: "jagjeet" } };
+  record.job.profileRoutingVersion = 1;
+}
 function harness({ stored = {}, saveError = null, failPostOnce = false, networkError = null, postStatus = 202,
-  postJsonError = null, failClientKeyWrite = false, failResearchWriteAt = null,
-  catalog = modelCatalog, catalogError = null, nativeMessaging, acceptedSettings = {}, reportError = null, afterSaveError = null,
+  postJsonError = null, failClientKeyWrite = false, beforeClientKeyWrite = null, beforeResearchRead = null,
+  failResearchWriteAt = null, beforeResearchWrite = null, beforeStatus = null,
+  catalog = modelCatalog, catalogError = null, nativeMessaging, acceptedSettings = {}, postReply = null, reportError = null, afterSaveError = null,
+  authState = { state: "signed_out" }, signInReply = null, authHttpStatus = 200, beforeAuthLogin = null, workerService = null,
   destination = "https://docs.google.com/spreadsheets/d/aaa/edit#gid=1", coordinator = null, saveImpl = null,
-  profiles = ["kevin", "jagjeet", "jose-ibero-2page", "michal-stefanow-2page"], getResponse = null, clock = null } = {}) {
+  profiles = ["kevin", "jagjeet", "miles-m-lacy", "jose-ibero-2page", "michal-stefanow-2page"], profileCandidates = null, getResponse = null, clock = null } = {}) {
   const calls = [], saves = [], outcomes = [], remembered = [], alarmCalls = [], reports = [];
   let researchWrites = 0;
   let state = { configured: true, sheetUrl: destination };
   let response = { state: "completed", completedAt: new Date().toISOString(), result };
   let banned = false;
-  const storage = { async get(key) { return Object.fromEntries((Array.isArray(key) ? key : [key]).map(name => [name, clone(stored[name])])); }, async set(values) {
+  const storage = { async get(key) {
+    const names = Array.isArray(key) ? key : [key];
+    if (names.includes("jobTrackerResearchV1") && beforeResearchRead) await beforeResearchRead();
+    return Object.fromEntries(names.map(name => [name, clone(stored[name])]));
+  }, async set(values) {
+    if (Object.hasOwn(values, "jobTrackerResearchClientV1") && beforeClientKeyWrite) await beforeClientKeyWrite();
     if (failClientKeyWrite && Object.hasOwn(values, "jobTrackerResearchClientV1")) throw new Error("Browser client key storage write failed.");
-    if (Object.hasOwn(values, "jobTrackerResearchV1") && ++researchWrites === failResearchWriteAt) throw new Error("Research storage write failed.");
+    if (Object.hasOwn(values, "jobTrackerResearchV1")) {
+      researchWrites++;
+      if (beforeResearchWrite) await beforeResearchWrite(values.jobTrackerResearchV1, researchWrites);
+      if (researchWrites === failResearchWriteAt) throw new Error("Research storage write failed.");
+    }
     Object.assign(stored, clone(values));
   }, async remove(key) { delete stored[key]; } };
   const alarms = { async create(name, options) { alarmCalls.push({ name, options: clone(options) }); }, async clear(name) { alarmCalls.push({ name, cleared: true }); } };
   const fetchImpl = async (url, options) => {
     calls.push({ url, options: { ...options, signal: undefined } });
     if (networkError) throw networkError;
+    if (url === "http://127.0.0.1:8787/") return { ok: true, json: async () => clone(workerService) };
+    if (url.endsWith("/auth") || url.endsWith("/auth/login")) {
+      if (url.endsWith("/auth/login") && beforeAuthLogin) await beforeAuthLogin();
+      return { ok: authHttpStatus < 400, status: authHttpStatus,
+        json: async () => clone(authHttpStatus >= 400 ? { error: "private-account-data" } : url.endsWith("/auth/login") ? signInReply : authState) };
+    }
     if (url.endsWith("/save-claim")) {
       if (!coordinator) return { ok: false, status: 404, json: async () => ({ error: "Save coordination route unavailable." }) };
       return { ok: true, json: async () => coordinator(url, clone(options), clone(response)) };
@@ -38,6 +68,7 @@ function harness({ stored = {}, saveError = null, failPostOnce = false, networkE
       return { ok: true, json: async () => clone(catalog) };
     }
     if (options.method === "POST") {
+      if (postReply) await postReply(url, options);
       if (failPostOnce) { failPostOnce = false; throw new Error("connection lost"); }
       if (postStatus >= 400) return { ok: false, status: postStatus, json: async () => {
         if (postJsonError) throw postJsonError;
@@ -47,7 +78,9 @@ function harness({ stored = {}, saveError = null, failPostOnce = false, networkE
     }
     return { ok: true, json: async () => clone(getResponse ? await getResponse(url, options) : response) };
   };
-  const sheetClient = { async getStatus() { return clone(state); }, async getOptions() { return { profiles: clone(profiles) }; }, async saveJob(data, options) { saves.push(clone({ data, options })); if (saveError) throw saveError; return saveImpl ? saveImpl(data, options, stored) : { status: "inserted" }; } };
+  const sheetClient = { async getStatus() { if (beforeStatus) await beforeStatus(); return clone(state); }, async getOptions() { return { profiles: clone(profiles) }; },
+    async getProfileCandidates() { return clone(profileCandidates ?? { candidates: profileFacts.filter(candidate => profiles.includes(candidate.profileId)), unavailable: [] }); },
+    async saveJob(data, options) { saves.push(clone({ data, options })); if (saveError) throw saveError; return saveImpl ? saveImpl(data, options, stored) : { status: "inserted" }; } };
   const ClockDate = clock ? class extends Date { constructor(...args) { super(...(args.length ? args : [clock()])); } static now() { return clock(); } } : Date;
   const context = vm.createContext({ URL, AbortSignal, Uint8Array, Date: ClockDate, fetch: fetchImpl, crypto, chrome: { storage: { local: storage }, alarms, runtime: { id: "stable-id" } } });
   for (const name of ["capture-policy", "profile-routing", "research-client"]) vm.runInContext(fs.readFileSync(require.resolve(`../src/${name}.js`), "utf8"), context);
@@ -56,10 +89,106 @@ function harness({ stored = {}, saveError = null, failPostOnce = false, networkE
     onNotSaved: async (record, details) => { reports.push(clone({ record, details })); if (reportError) throw reportError; },
     onOutcome: async (_record, message) => outcomes.push(message) });
   return { client, stored, calls, saves, outcomes, remembered, alarmCalls, reports, setResponse(value) { response = value; },
-    setNetworkError(value) { networkError = value; }, changeSheet() { state.sheetUrl += "different"; }, disconnect() { state.configured = false; }, ban() { banned = true; } };
+    setProfiles(value) { profiles = value; }, setProfileCandidates(value) { profileCandidates = value; },
+    setNetworkError(value) { networkError = value; }, setWorkerService(value) { workerService = value; }, changeSheet() { state.sheetUrl += "different"; }, disconnect() { state.configured = false; }, ban() { banned = true; } };
 }
 
 const FILE_DESTINATION = "applicantally-file:00000000-0000-0000-0000-000000000001";
+test("auth status is whitelisted and never polls, saves or changes research settings", async () => {
+  const stored = { jobTrackerResearchModelV1: "chosen-model", jobTrackerResearchV1: [{ requestId: "existing-job", state: "researching" }] };
+  const h = harness({ stored, authState: { state: "pending", expiresAt: "2026-10-23T15:00:00Z", authUrl: "private-url", account: { email: "private" }, accessToken: "private" } });
+  assert.deepEqual(clone(await h.client.getAuth()), { state: "pending", expiresAt: "2026-10-23T15:00:00Z" });
+  assert.equal(h.calls.length, 1); assert.equal(h.calls[0].options.method, "GET");
+  assert.equal(stored.jobTrackerResearchModelV1, "chosen-model"); assert.equal(stored.jobTrackerResearchV1[0].state, "researching");
+  assert.equal(h.saves.length, 0); assert.equal(h.alarmCalls.length, 0);
+});
+
+test("explicit sign-in coalesces concurrent clicks and returns only the official login page", async () => {
+  let release;
+  const waiting = new Promise(resolve => { release = resolve; });
+  const authUrl = "https://auth.openai.com/oauth/authorize?state=test";
+  const h = harness({ signInReply: { state: "pending", authUrl, loginId: "private", account: "private" }, beforeAuthLogin: () => waiting });
+  const first = h.client.startSignIn(), second = h.client.startSignIn();
+  assert.equal(first, second); release();
+  assert.deepEqual(clone(await first), { state: "pending", authUrl });
+  assert.equal(h.calls.length, 1); assert.equal(h.calls[0].options.body, "{}");
+  assert.equal(h.calls[0].options.redirect, "error"); assert.equal(h.calls[0].options.cache, "no-store");
+  assert.equal(h.saves.length, 0); assert.equal(h.stored.jobTrackerResearchV1, undefined);
+});
+
+test("sign-in rejects untrusted URLs and unexpected states without creating research", async () => {
+  for (const authUrl of ["http://auth.openai.com/oauth/authorize", "https://auth.openai.com.evil.test/", "https://evil.test/", "javascript:alert(1)", "https://user@auth.openai.com/", "https://auth.openai.com:444/", "https://chatgpt.com/#token", "not a URL"]) {
+    const h = harness({ signInReply: { state: "pending", authUrl } });
+    await assert.rejects(h.client.startSignIn(), error => error.code === "RESEARCH_AUTH_URL_INVALID");
+    assert.equal(h.calls.length, 1); assert.equal(h.saves.length, 0);
+  }
+  for (const state of ["researching", null, "completed"]) {
+    const h = harness({ authState: { state } });
+    await assert.rejects(h.client.getAuth(), error => error.code === "RESEARCH_AUTH_INVALID");
+  }
+  const h = harness({ signInReply: { state: "signed_in", authUrl: "https://evil.test/", accessToken: "private" } });
+  assert.deepEqual(clone(await h.client.startSignIn()), { state: "signed_in" });
+});
+
+test("auth errors are actionable and do not echo server account details", async () => {
+  for (const authHttpStatus of [404, 409, 500]) {
+    const h = harness({ authHttpStatus });
+    await assert.rejects(h.client.startSignIn(), error => !error.message.includes("private-account-data") &&
+      (authHttpStatus === 404 ? error.code === "RESEARCH_AUTH_UPDATE_REQUIRED" : authHttpStatus === 409 ? /another browser profile/u.test(error.message) : /could not connect/u.test(error.message)));
+    assert.equal(h.calls.length, 1);
+  }
+  const h = harness({ networkError: new Error("private-network-detail") });
+  await assert.rejects(h.client.getAuth(), /Sign in with ChatGPT to reconnect/u);
+});
+
+test("explicit sign-in recovers an offline worker once and shares concurrent clicks", async () => {
+  let launches = 0;
+  const authUrl = "https://auth.openai.com/oauth/authorize?state=recovered";
+  const h = harness({ networkError: new Error("connection refused"),
+    stored: { jobTrackerResearchModelV1: "chosen-model", jobTrackerResearchEffortV1: "high" },
+    signInReply: { state: "pending", authUrl, accessToken: "private-token" },
+    nativeMessaging: async () => {
+      launches++;
+      h.setNetworkError(null);
+      return { ok: true, status: "ready" };
+    } });
+  const first = h.client.startSignIn(), second = h.client.startSignIn();
+  assert.equal(first, second);
+  assert.deepEqual(clone(await first), { state: "pending", authUrl });
+  assert.equal(launches, 1);
+  assert.equal(h.calls.filter(call => call.url.endsWith("/auth/login")).length, 2);
+  assert.equal(h.calls.filter(call => call.options.method === "POST").length, 2);
+  assert.equal(h.stored.jobTrackerResearchModelV1, "chosen-model");
+  assert.equal(h.stored.jobTrackerResearchEffortV1, "high");
+  assert.equal((h.stored.jobTrackerResearchV1 || []).length, 0);
+  assert.equal(h.saves.length, 0);
+});
+
+test("offline sign-in retains the startup diagnosis without looping or retrying login", async () => {
+  let launches = 0;
+  const h = harness({ networkError: new Error("offline"), nativeMessaging: async () => {
+    launches++;
+    throw new Error("Native host has exited.");
+  } });
+  await assert.rejects(h.client.startSignIn(), error => error.code === "RESEARCH_HELPER_FAILED" &&
+    /install-research-helper\.cmd/u.test(error.message) && !/Reload the extension/u.test(error.message));
+  assert.equal(launches, 1);
+  assert.equal(h.calls.filter(call => call.url.endsWith("/auth/login")).length, 1);
+  assert.equal(h.saves.length, 0);
+});
+
+test("sign-in recovery is bounded when the starter responds but the service stays offline", async () => {
+  let launches = 0;
+  const h = harness({ networkError: new Error("offline"), nativeMessaging: async () => {
+    launches++;
+    return { ok: true, status: "ready" };
+  } });
+  await assert.rejects(h.client.startSignIn(), error => error.code === "RESEARCH_UNAVAILABLE");
+  assert.equal(launches, 1);
+  assert.equal(h.calls.filter(call => call.url.endsWith("/auth/login")).length, 2);
+  assert.equal((h.stored.jobTrackerResearchV1 || []).length, 0);
+});
+
 function saveCoordinator() {
   const claims = new Map(), calls = [];
   const service = async (url, options, response) => {
@@ -281,7 +410,7 @@ test("Jobright preserves ordinary Apply only for an explicit false flag and a sa
   }
 });
 
-test("ordinary LinkedIn and Jobright jobs share AI role and experience checks and save with Jagjeet without application research", async () => {
+test("ordinary LinkedIn and Jobright jobs save the AI-selected documented profile without application research", async () => {
   const experience = "3 years of professional software engineering experience required.";
   const description = `${duties} ${experience}`;
   for (const [sourceUrl, jobId] of [
@@ -289,7 +418,7 @@ test("ordinary LinkedIn and Jobright jobs share AI role and experience checks an
     ["https://jobright.ai/jobs/info/123456789012345678901234", "123456789012345678901234"]
   ]) {
     const h = harness({ destination: FILE_DESTINATION, coordinator: saveCoordinator() });
-    const target = { ...job, title: "Senior Software Engineer", description, sourceUrl, jobId, isEasyApply: false,
+    const target = { ...job, title: "Software Engineer", description, sourceUrl, jobId, isEasyApply: false,
       applyUrl: "https://careers.mews.com/jobs/123", selectedRegion: "us", selectedRegionSource: "search-control" };
     const started = await h.client.start(target);
     assert.equal(started.status, "researching");
@@ -299,7 +428,7 @@ test("ordinary LinkedIn and Jobright jobs share AI role and experience checks an
     assert.equal(payload.job.description, description);
     h.setResponse({ state: "completed", completedAt: new Date().toISOString(), result: {
       decision: "save", company: target.company, title: target.title, role,
-      experience: { minimumYears: 3, scope: "senior", evidence: experience }
+      experience: { minimumYears: 3, scope: "senior", evidence: experience }, profileSelection: profileChoice("jagjeet")
     } });
     await h.client.poll();
     assert.equal(h.saves.length, 1, sourceUrl);
@@ -340,6 +469,7 @@ test("UI recovery sends only the fixed start action and shares concurrent startu
   const h = harness({ stored: { jobTrackerResearchModelV1: "session-model-beta" }, nativeMessaging: async (...args) => { nativeCalls.push(args); return pending; } });
   const first = h.client.startWorker(), second = h.client.startWorker();
   assert.equal(first, second);
+  await waitForTest(() => nativeCalls.length === 1, "native startup after the health check");
   assert.deepEqual(clone(nativeCalls), [["com.applicantally.job_research", { action: "start" }]]);
   ready({ ok: true, status: "ready", alreadyRunning: false });
   assert.deepEqual(clone(await first), { status: "ready", alreadyRunning: false });
@@ -354,6 +484,48 @@ test("missing or failed recovery reports setup/conflict errors without changing 
   const queued = clone(h.stored.jobTrackerResearchV1);
   await assert.rejects(h.client.startWorker(), error => error.code === "RESEARCH_PORT_CONFLICT");
   assert.deepEqual(h.stored.jobTrackerResearchV1, queued);
+});
+
+test("a healthy worker reconnects without an installed or working native starter", async () => {
+  for (const nativeMessaging of [undefined, async () => { throw new Error("Native host has exited."); }]) {
+    const h = harness({ nativeMessaging, workerService: { name: "resume-template-gated-builder", tools: ["complete_job_capture"] } });
+    assert.deepEqual(clone(await h.client.startWorker()), { status: "ready", alreadyRunning: true });
+    const probe = h.calls.find(call => call.url === "http://127.0.0.1:8787/");
+    assert.equal(probe.options.redirect, "error");
+    assert.equal(probe.options.cache, "no-store");
+    assert.equal(probe.options.headers, undefined);
+    assert.equal(h.saves.length, 0);
+  }
+});
+
+test("an unrelated service cannot bypass missing native recovery", async () => {
+  for (const workerService of [{ name: "other-service", tools: ["complete_job_capture"] },
+    { name: "resume-template-gated-builder", tools: [] }, null]) {
+    const h = harness({ workerService });
+    await assert.rejects(h.client.startWorker(), error => error.code === "RESEARCH_HELPER_MISSING");
+  }
+});
+
+test("a native disconnect after successful startup is confirmed through the actual service", async () => {
+  const h = harness({ nativeMessaging: async () => {
+    h.setWorkerService({ name: "resume-template-gated-builder", tools: ["complete_job_capture"] });
+    throw new Error("Native host has exited.");
+  } });
+  assert.deepEqual(clone(await h.client.startWorker()), { status: "ready", alreadyRunning: true });
+  assert.equal(h.calls.filter(call => call.url === "http://127.0.0.1:8787/").length, 2);
+});
+
+test("failed native startup can be retried after repair", async () => {
+  let repaired = false, launches = 0;
+  const h = harness({ nativeMessaging: async () => {
+    launches++;
+    if (!repaired) throw new Error("Native host has exited.");
+    return { ok: true, status: "ready" };
+  } });
+  await assert.rejects(h.client.startWorker(), error => error.code === "RESEARCH_HELPER_FAILED");
+  repaired = true;
+  assert.equal((await h.client.startWorker()).status, "ready");
+  assert.equal(launches, 2);
 });
 
 test("choosing a model validates against the current catalog and preserves the preference on rejection", async () => {
@@ -714,6 +886,7 @@ test("repaired queued or already-completed research keeps its frozen routing, mo
     const first = await terminalResearchFailure(target, { destination: FILE_DESTINATION, coordinator: saveCoordinator(), stored: {
       jobTrackerResearchModelV1: "session-model-alpha", jobTrackerResearchEffortV1: "ultra"
     } });
+    legacyProfileRouting(first.stored.jobTrackerResearchV1[0]);
     const original = clone(first.stored.jobTrackerResearchV1[0]), coordinator = saveCoordinator();
     first.stored.jobTrackerResearchModelV1 = "session-model-beta";
     first.stored.jobTrackerResearchEffortV1 = "medium";
@@ -776,6 +949,7 @@ test("a terminal-only queue keeps a slow alarm and discovers a later repair with
   const evidence = "3 years of professional software engineering experience required.";
   const target = { ...job, isEasyApply: false, selectedRegion: "us", selectedRegionSource: "search-control", description: `${job.description} ${evidence}` };
   const h = await terminalResearchFailure(target, { destination: FILE_DESTINATION, coordinator: saveCoordinator(), clock: () => now });
+  legacyProfileRouting(h.stored.jobTrackerResearchV1[0]);
   const original = clone(h.stored.jobTrackerResearchV1[0]);
   assert.equal(h.alarmCalls.at(-1).options.periodInMinutes, 5, "the final failure must not remove its recovery wakeup");
   h.calls.length = 0;
@@ -849,7 +1023,7 @@ test("research persists first, sends only public job fields, then writes verifie
 
 test("model-capacity backoff remains pending until verified research completes with the frozen US profile routing", async () => {
   const h = harness();
-  const started = await h.client.start({ ...job, selectedRegion: "us", profileRoutingVersion: 1 });
+  const started = await h.client.start({ ...job, selectedRegion: "us" });
   const routing = clone(h.stored.jobTrackerResearchV1[0].profileRouting);
   h.setResponse({ state: "queued", retryableResearch: true, retryAt: Date.now() + 60_000,
     retryCount: 2, error: "Selected model is at capacity." });
@@ -858,11 +1032,11 @@ test("model-capacity backoff remains pending until verified research completes w
   assert.notEqual(h.stored.jobTrackerResearchV1[0].terminal, true);
   assert.deepEqual(h.stored.jobTrackerResearchV1[0].profileRouting, routing);
   h.setResponse({ state: "completed", completedAt: new Date().toISOString(),
-    result: { ...result, experience: { minimumYears: null, scope: "ordinary", evidence: duties } } });
+    result: { ...result, experience: { minimumYears: null, scope: "ordinary", evidence: duties }, profileSelection: profileChoice("kevin") } });
   await h.client.poll(); await h.client.poll();
   assert.equal(h.saves.length, 1);
   assert.equal(h.saves[0].options.requestId, started.requestId);
-  assert.equal(h.saves[0].options.profile, "jagjeet");
+  assert.equal(h.saves[0].options.profile, "kevin");
 });
 
 test("excluded roles never submit research and legacy pending exclusions cannot poll or write", async () => {
@@ -1157,6 +1331,37 @@ test("Hybrid with an explicit fully remote offer still researches Easy Apply and
   assert.equal(h.saves.length, 1); assert.match(h.saves[0].data.info, /Fully remote confirmed/);
 });
 
+test("an unknown-label CLA-style Remote title passes the same shared evidence verification before save", async () => {
+  const title = "Senior ERP (Workday) Engineer - Remote";
+  for (const workplaceType of ["unknown", "", undefined]) {
+    const h = harness();
+    const target = { ...job, title, workplaceType, description: duties, isEasyApply: false };
+    await h.client.start(target);
+    h.setResponse({ state: "completed", completedAt: new Date().toISOString(), result: { ...result, title,
+      application: undefined, fullyRemote: true, remoteEvidence: title } });
+    await h.client.poll();
+    assert.equal(h.saves.length, 1, String(workplaceType));
+    assert.match(h.saves[0].data.info, /Fully remote confirmed from job title: Senior ERP \(Workday\) Engineer - Remote/);
+  }
+});
+
+test("title-only remote failures are consistently reported as remote verification errors", async () => {
+  for (const target of [
+    { title: "Senior ERP (Workday) Engineer - Remote", workplaceType: "hybrid", description: duties },
+    { title: "Senior ERP (Workday) Engineer - Remote", workplaceType: "on-site", description: duties },
+    { title: "Senior ERP (Workday) Engineer - Remote", workplaceType: "unknown", description: `${duties} Office attendance is required.` },
+    { title: "Remote Sensing Engineer", workplaceType: "unknown", description: duties },
+    { title: "Software Engineer - Not Remote", workplaceType: "unknown", description: duties }
+  ]) {
+    const h = harness(); await h.client.start({ ...job, ...target, isEasyApply: false });
+    h.setResponse({ state: "completed", completedAt: new Date().toISOString(), result: { ...result, title: target.title,
+      application: undefined, fullyRemote: true, remoteEvidence: target.title } });
+    await h.client.poll();
+    assert.equal(h.saves.length, 0, target.title);
+    assert.equal(h.reports.at(-1).details.error.code, "REMOTE_EVIDENCE_INVALID", target.title);
+  }
+});
+
 test("the search country overrides the remembered profile without sharing candidate settings", async () => {
   for (const [selectedRegion, expected] of [["uk", "michal-stefanow-2page"], ["colombia", "jose-ibero-2page"], ["latam", "jose-ibero-2page"]]) {
     const h = harness();
@@ -1165,43 +1370,452 @@ test("the search country overrides the remembered profile without sharing candid
     assert.equal(started.profile, expected);
     const payload = JSON.parse(h.calls[0].options.body);
     assert.equal(payload.job.selectedRegion, selectedRegion); assert.equal(payload.job.selectedRegionSource, "search-control");
-    assert.equal(payload.job.profileRoutingVersion, 1); assert.equal(payload.job.profile, undefined); assert.equal(payload.job.profiles, undefined);
+    assert.equal(payload.job.profileRoutingVersion, 2); assert.equal(payload.job.profile, undefined); assert.equal(payload.job.profiles, undefined);
     await h.client.poll(); assert.equal(h.saves[0].options.profile, expected); assert.equal(h.saves[0].options.trashed, undefined);
   }
 });
 
-test("US required years and no-years scope choose Kevin or Jagjeet without automatic Trash", async () => {
+test("US profile selection follows the AI choice and overall years rather than fixed title or five-year rules", async () => {
   for (const [minimumYears, title, evidence, scope, expected] of [
     [3, "Senior Software Engineer", "3 years of software engineering experience required; 5 years preferred.", "senior", "jagjeet"],
-    [4, "Senior Software Engineer", "4–7 years of professional software engineering experience required.", "senior", "jagjeet"],
-    [5, "Software Engineer", "5+ years of professional software engineering experience required.", "ordinary", "kevin"],
-    [null, "Forward Deployed Engineer", "Own complex data migrations from legacy EHRs and billing systems, end to end", "senior", "kevin"],
+    [4, "Sr. Software Engineer", "4–7 years of professional software engineering experience required.", "ordinary", "miles-m-lacy"],
+    [3, "Application Architect", "3–5 years of professional software engineering experience required.", "ordinary", "jagjeet"],
+    [3, "Software Engineer", "3–5 years of professional software engineering experience required.", "ordinary", "kevin"],
+    [4, "Software Engineer", "4 years of professional software engineering experience required; 7 years preferred.", "ordinary", "miles-m-lacy"],
+    [5, "Software Engineer", "5+ years of professional software engineering experience required.", "ordinary", "miles-m-lacy"],
     [null, "Software Engineer", "Implement features within the existing architecture and maintain unit tests.", "ordinary", "jagjeet"],
-    [null, "Senior Software Engineer", "Implement features within the existing architecture and maintain unit tests.", "ordinary", "kevin"]
+    [null, "Senior Software Engineer", "Implement features within the existing architecture and maintain unit tests.", "ordinary", "miles-m-lacy"]
   ]) {
     const h = harness();
     const target = { ...job, title, isEasyApply: false, selectedRegion: "us", description: `${job.description} ${evidence}${minimumYears === null ? " No minimum years of experience." : ""}` };
     const started = await h.client.start(target, { profile: "jose-ibero-2page" });
     const retry = await h.client.start(target, { profile: "different-profile" });
     assert.equal(retry.requestId, started.requestId); assert.equal(h.calls.length, 1);
-    h.setResponse({ state: "completed", completedAt: new Date().toISOString(), result: { decision: "save", company: target.company, title, role, experience: { minimumYears, scope, evidence } } });
+    const payload = JSON.parse(h.calls[0].options.body);
+    assert.equal(payload.profileSelectionContext.version, 2);
+    assert.equal(payload.profileSelectionContext.policy, "documented-relevance-overall-years-v1");
+    assert.deepEqual(payload.profileSelectionContext.candidates.map(candidate => candidate.profileId), ["kevin", "jagjeet", "miles-m-lacy"]);
+    assert.match(payload.profileSelectionContext.asOf, /^\d{4}-\d{2}-\d{2}$/u);
+    h.setResponse({ state: "completed", completedAt: new Date().toISOString(), result: { decision: "save", company: target.company, title, role,
+      experience: { minimumYears, scope, evidence }, profileSelection: profileChoice(expected) } });
     await h.client.poll(); assert.equal(h.saves[0].options.profile, expected); assert.equal(h.saves[0].options.trashed, undefined);
     assert.doesNotMatch(h.outcomes[0], /Trash/);
   }
+});
+
+test("US data and AI roles compare registered profiles instead of forcing Miles by category", async () => {
+  const dataDuties = "Build and maintain production ingestion pipelines, warehouse models and automated data quality checks.";
+  for (const [title, category, minimumYears, expected] of [
+    ["Senior Data Engineer", "data-engineering", 8, "kevin"],
+    ["Analytics Engineer", "data-engineering", 3, "jagjeet"],
+    ["SQL Developer", "data-engineering", null, "kevin"],
+    ["Senior Data Engineer", "data-ai-engineering", 4, "miles-m-lacy"],
+    ["ML Engineer", "data-ai-engineering", 3, "jagjeet"],
+    ["AI Engineer", "data-ai-engineering", null, "miles-m-lacy"]
+  ]) {
+    const evidence = minimumYears === null ? dataDuties : `Requires ${minimumYears}+ years of professional engineering experience.`;
+    const target = { ...job, title, description: `${dataDuties} ${evidence}`, selectedRegion: "us", isEasyApply: false,
+      applyUrl: "https://mews.com/careers/jobs/123" };
+    const h = harness({ profiles: ["kevin", "jagjeet", "miles-m-lacy"] });
+    const started = await h.client.start(target, { profile: "kevin" });
+    assert.equal(JSON.parse(h.calls[0].options.body).profileSelectionContext.candidates.length, 3);
+    h.setResponse({ state: "completed", completedAt: new Date().toISOString(), result: {
+      decision: "save", company: target.company, title, role: { eligible: true, category, evidence: dataDuties },
+      experience: { minimumYears, scope: "ordinary", evidence }, profileSelection: profileChoice(expected)
+    } });
+    await h.client.poll();
+    assert.equal(h.saves.length, 1, title);
+    assert.equal(h.saves[0].options.profile, expected, title);
+    assert.equal(h.saves[0].options.requestId, started.requestId);
+    assert.equal(h.saves[0].options.trashed, undefined);
+  }
+});
+
+test("a data role can use a documented eligible alternative when Miles is not registered", async () => {
+  const dataDuties = "Build and maintain production ingestion pipelines, warehouse models and automated data quality checks.";
+  const target = { ...job, title: "Senior Data Engineer", description: dataDuties, selectedRegion: "us", isEasyApply: false,
+    applyUrl: "https://mews.com/careers/jobs/123" };
+  const h = harness({ profiles: ["kevin", "jagjeet"] });
+  await h.client.start(target, { profile: "kevin" });
+  h.setResponse({ state: "completed", completedAt: new Date().toISOString(), result: {
+    decision: "save", company: target.company, title: target.title,
+    role: { eligible: true, category: "data-engineering", evidence: dataDuties },
+    experience: { minimumYears: null, scope: "ordinary", evidence: dataDuties }, profileSelection: profileChoice("kevin")
+  } });
+  await h.client.poll();
+  assert.equal(h.saves.length, 1);
+  assert.equal(h.saves[0].options.profile, "kevin");
+  assert.equal(h.stored.jobTrackerResearchV1[0].state, "saved");
+});
+
+test("AI profile selection cannot bypass excluded data role levels or fabricated engineering evidence", async () => {
+  const dataDuties = "Build and maintain production ingestion pipelines, warehouse models and automated data quality checks.";
+  for (const title of ["Lead Data Engineer", "Principal Data Engineer", "Junior Data Engineer"]) {
+    const h = harness({ profiles: ["kevin", "jagjeet", "miles-m-lacy"] });
+    assert.equal((await h.client.start({ ...job, title, description: dataDuties, selectedRegion: "us" })).status, "skipped");
+    assert.equal(h.calls.length, 0); assert.equal(h.saves.length, 0);
+  }
+  const h = harness({ profiles: ["kevin", "jagjeet", "miles-m-lacy"] });
+  const target = { ...job, title: "Data Engineer", description: duties, selectedRegion: "us", isEasyApply: false,
+    applyUrl: "https://mews.com/careers/jobs/123" };
+  await h.client.start(target);
+  h.setResponse({ state: "completed", completedAt: new Date().toISOString(), result: {
+    decision: "save", company: target.company, title: target.title,
+    role: { eligible: true, category: "data-engineering", evidence: dataDuties },
+    experience: { minimumYears: null, scope: "ordinary", evidence: duties }
+  } });
+  await h.client.poll();
+  assert.equal(h.saves.length, 0);
+  assert.equal(h.reports.at(-1).details.stage, "role-verification");
 });
 
 test("US evidence is required; retries retain the selected profile and discard retired Trash flags", async () => {
   const evidence = "5+ years of professional software development experience required.";
   const target = { ...job, selectedRegion: "us", description: `${job.description} ${evidence}` };
   const missing = harness(); await missing.client.start(target); await missing.client.poll();
-  assert.equal(missing.saves.length, 0); assert.match(missing.outcomes[0], /experience requirements could not be confirmed/);
+  assert.equal(missing.saves.length, 0); assert.match(missing.outcomes[0], /overall required years could not be confirmed/);
   const first = harness({ saveError: Object.assign(new Error("offline"), { code: "LOCAL_STORE_UNAVAILABLE" }) });
   const started = await first.client.start(target);
-  first.setResponse({ state: "completed", completedAt: new Date().toISOString(), result: { ...result, experience: { minimumYears: 5, scope: "ordinary", evidence } } });
+  first.setResponse({ state: "completed", completedAt: new Date().toISOString(), result: { ...result, experience: { minimumYears: 5, scope: "ordinary", evidence }, profileSelection: profileChoice("kevin") } });
   await first.client.poll(); assert.equal(first.stored.jobTrackerResearchV1[0].profile, "kevin");
   first.stored.jobTrackerResearchV1[0].saveTrashed = true; first.stored.jobTrackerResearchV1[0].profileSelection.trashed = true;
-  const resumed = harness({ stored: first.stored, profiles: ["other-profile"] }); await resumed.client.poll();
+  const resumed = harness({ stored: first.stored }); await resumed.client.poll();
   assert.equal(resumed.saves[0].options.profile, "kevin"); assert.equal(resumed.saves[0].options.requestId, started.requestId);
   assert.equal(resumed.saves[0].options.trashed, undefined); assert.equal(resumed.stored.jobTrackerResearchV1[0].saveTrashed, undefined);
   assert.equal(resumed.stored.jobTrackerResearchV1[0].profileSelection.trashed, undefined);
+});
+
+test("a CACI-style seven-year overall requirement rejects an AI choice with insufficient documented tenure", async () => {
+  const now = Date.UTC(2026, 10, 9, 12), evidence = "7+ years of related technical experience required.";
+  const target = { ...job, title: "AI/ML Engineer (Computer Vision)", description: `${duties} ${evidence}`,
+    selectedRegion: "us", isEasyApply: false, applyUrl: "https://careers.mews.com/jobs/123" };
+  const h = harness({ clock: () => now }); await h.client.start(target);
+  h.setResponse({ state: "completed", completedAt: new Date(now).toISOString(), result: {
+    decision: "save", company: target.company, title: target.title, role,
+    experience: { minimumYears: 7, scope: "ordinary", evidence }, profileSelection: profileChoice("jagjeet", "ML-adjacent work is closest.")
+  } });
+  await h.client.poll();
+  assert.equal(h.saves.length, 0);
+  assert.equal(h.reports.at(-1).details.stage, "profile-selection");
+  assert.match(h.reports.at(-1).details.reason, /years|experience|tenure/iu);
+  assert.equal(h.stored.jobTrackerResearchV1[0].terminal, true);
+});
+
+test("specialty-only and preferred years do not add an overall hard minimum", async () => {
+  const evidence = "Required: seven years of C++ development. Ten years of industry experience preferred.";
+  const target = { ...job, title: "Senior Software Engineer", description: `${duties} ${evidence}`,
+    selectedRegion: "us", isEasyApply: false, applyUrl: "https://careers.mews.com/jobs/123" };
+  const h = harness(); await h.client.start(target);
+  h.setResponse({ state: "completed", completedAt: new Date().toISOString(), result: {
+    decision: "save", company: target.company, title: target.title, role,
+    experience: { minimumYears: null, scope: "senior", evidence }, profileSelection: profileChoice("jagjeet")
+  } });
+  await h.client.poll();
+  assert.equal(h.saves.length, 1); assert.equal(h.saves[0].options.profile, "jagjeet");
+});
+
+test("no profile passing twenty overall years keeps its reason in research without adding it to Notes", async () => {
+  const now = Date.UTC(2026, 10, 9, 12), evidence = "20 years of overall technical engineering experience required.";
+  const reason = "No enabled profile documents twenty overall years of engineering experience.";
+  const target = { ...job, description: `${duties} ${evidence}`, selectedRegion: "us" };
+  const h = harness({ clock: () => now }); await h.client.start(target);
+  h.setResponse({ state: "completed", completedAt: new Date(now).toISOString(), result: {
+    decision: "save", company: target.company, title: target.title, role,
+    application: result.application,
+    experience: { minimumYears: 20, scope: "ordinary", evidence }, profileSelection: profileChoice(null, reason)
+  } });
+  await h.client.poll();
+  assert.equal(h.saves.length, 1); assert.equal(h.saves[0].options.profile, "");
+  assert.equal(h.saves[0].options.trashed, undefined);
+  assert.equal(h.saves[0].data.info, `LinkedIn job: ${job.sourceUrl}`);
+  assert.doesNotMatch(h.saves[0].data.info, /Profile unresolved|No enabled profile documents twenty/u);
+  assert.match(h.outcomes.at(-1), /Profile unresolved/u);
+  assert.equal(h.stored.jobTrackerResearchV1[0].profileSelection.reason, reason);
+  assert.equal(h.stored.jobTrackerResearchV1[0].state, "saved");
+});
+
+test("resolved profile-selection reasons stay in research and do not occupy job Notes", async () => {
+  const evidence = "5 years of overall software engineering experience required.";
+  const reason = "Kevin has over ten documented engineering years; this explanation belongs in research.";
+  const target = { ...job, description: `${job.description} ${evidence}`, selectedRegion: "us" };
+  const h = harness(); await h.client.start(target);
+  h.setResponse({ state: "completed", completedAt: new Date().toISOString(), result: {
+    decision: "save", company: target.company, title: target.title, role,
+    application: result.application,
+    experience: { minimumYears: 5, scope: "ordinary", evidence }, profileSelection: profileChoice("kevin", reason)
+  } });
+  await h.client.poll();
+  assert.equal(h.saves.length, 1);
+  assert.equal(h.saves[0].options.profile, "kevin");
+  assert.equal(h.saves[0].data.info, `LinkedIn job: ${job.sourceUrl}`);
+  assert.equal(h.stored.jobTrackerResearchV1[0].profileSelection.reason, reason);
+});
+
+for (const change of ["disabled", "revision changed"]) {
+  test(`a selected profile ${change} before saving cannot use stale registered evidence`, async () => {
+    const evidence = "3 years of overall software engineering experience required.";
+    const target = { ...job, description: `${duties} ${evidence}`, selectedRegion: "us", isEasyApply: false,
+      applyUrl: "https://careers.mews.com/jobs/123" };
+    const h = harness(); await h.client.start(target);
+    const context = clone({ candidates: profileFacts, unavailable: [] });
+    if (change === "disabled") context.candidates = context.candidates.filter(candidate => candidate.profileId !== "kevin");
+    else context.candidates.find(candidate => candidate.profileId === "kevin").revision = "d".repeat(64);
+    h.setProfileCandidates(context);
+    h.setResponse({ state: "completed", completedAt: new Date().toISOString(), result: {
+      decision: "save", company: target.company, title: target.title, role,
+      experience: { minimumYears: 3, scope: "ordinary", evidence }, profileSelection: profileChoice("kevin")
+    } });
+    await h.client.poll();
+    assert.equal(h.saves.length, 0);
+    assert.equal(h.reports.at(-1).details.stage, "profile-selection");
+    assert.match(h.reports.at(-1).details.reason, /changed|enabled|available|revision/iu);
+  });
+}
+
+test("new captures require an AI profile result and report a helper upgrade instead of old fixed routing", async () => {
+  const evidence = "3 years of overall software engineering experience required.";
+  const target = { ...job, description: `${duties} ${evidence}`, selectedRegion: "us", isEasyApply: false,
+    applyUrl: "https://careers.mews.com/jobs/123" };
+  const h = harness(); await h.client.start(target);
+  h.setResponse({ state: "completed", completedAt: new Date().toISOString(), result: {
+    decision: "save", company: target.company, title: target.title, role,
+    experience: { minimumYears: 3, scope: "ordinary", evidence }
+  } });
+  await h.client.poll();
+  assert.equal(h.saves.length, 0);
+  assert.match(h.reports.at(-1).details.reason, /update|upgrade/iu);
+});
+
+function heldOperation(t) {
+  let release;
+  const promise = new Promise(resolve => { release = resolve; });
+  t.after(release);
+  return { promise, release };
+}
+async function waitForTest(predicate, reason) {
+  for (let turns = 0; turns < 100 && !predicate(); turns++) await new Promise(setImmediate);
+  assert.ok(predicate(), reason);
+}
+async function independentAdmission(promise) {
+  let settled = false;
+  void promise.then(() => { settled = true; }, () => { settled = true; });
+  await waitForTest(() => settled, "durable admission must settle while the processing gate is still held");
+  return promise;
+}
+const anotherJob = { ...job, company: "Another Example", jobId: "456", sourceUrl: "https://www.linkedin.com/jobs/view/456" };
+
+test("a stalled poll GET cannot hold durable admission, frozen choices or replay identity", async t => {
+  const gate = heldOperation(t);
+  let reading = false;
+  const h = harness({ stored: { jobTrackerResearchModelV1: "session-model-alpha", jobTrackerResearchEffortV1: "high" },
+    getResponse: async () => { reading = true; await gate.promise; return { state: "researching" }; } });
+  const first = await h.client.start(job, { profile: "kevin" });
+  const polling = h.client.poll();
+  await waitForTest(() => reading, "poll reached its worker read");
+  assert.equal(h.client.poll(), polling, "alarm polls coalesce instead of queuing ahead of new submissions");
+  const next = await independentAdmission(h.client.start(anotherJob, { profile: "jagjeet" }));
+  assert.equal(next.status, "researching"); assert.equal(next.queued, true);
+  assert.notEqual(next.requestId, first.requestId);
+  const durable = h.stored.jobTrackerResearchV1.find(record => record.requestId === next.requestId);
+  assert.equal(durable.state, "requesting"); assert.equal(durable.profile, "jagjeet");
+  assert.equal(durable.model, "session-model-alpha"); assert.equal(durable.reasoningEffort, "high");
+  assert.equal(durable.sheetUrl, h.stored.jobTrackerResearchV1[0].sheetUrl);
+  const replay = await independentAdmission(h.client.start(anotherJob, { profile: "jagjeet" }));
+  assert.equal(replay.requestId, next.requestId); assert.equal(replay.replayed, true);
+  assert.equal(h.calls.filter(call => call.options.method === "POST").length, 1);
+  await h.client.setModel("session-model-beta");
+  gate.release(); await polling; await h.client.poll();
+  assert.deepEqual(h.stored.jobTrackerResearchV1.map(record => record.requestId).sort(), [first.requestId, next.requestId].sort());
+  const posts = h.calls.filter(call => call.options.method === "POST").map(call => JSON.parse(call.options.body));
+  assert.equal(posts.length, 2); assert.equal(posts[1].requestId, next.requestId);
+  assert.equal(posts[1].model, "session-model-alpha"); assert.equal(posts[1].reasoningEffort, "high");
+  assert.equal(h.saves.length, 0);
+});
+
+test("an in-flight native save cannot hold admission or overwrite the later UUID", async t => {
+  const gate = heldOperation(t), coordinator = saveCoordinator(), files = new Map();
+  const h = harness({ destination: FILE_DESTINATION, coordinator, saveImpl: async (data, options) => {
+    await gate.promise; files.set(options.requestId, clone(data)); return { inserted: true };
+  } });
+  const first = await h.client.start(job, { profile: "kevin" });
+  const polling = h.client.poll();
+  await waitForTest(() => h.saves.length === 1, "poll reached its native write");
+  const next = await independentAdmission(h.client.start(anotherJob, { profile: "jagjeet" }));
+  assert.equal(next.queued, true); assert.equal(h.stored.jobTrackerResearchV1.length, 2);
+  assert.equal(h.stored.jobTrackerResearchV1.find(record => record.requestId === first.requestId).saveClaim.phase, "writing");
+  assert.equal(coordinator.claims.size, 1);
+  gate.release(); await polling; await h.client.poll(); await h.client.poll();
+  assert.equal(h.stored.jobTrackerResearchV1.find(record => record.requestId === first.requestId).state, "saved");
+  assert.ok(h.stored.jobTrackerResearchV1.some(record => record.requestId === next.requestId));
+  assert.equal(h.saves.length, 1); assert.equal(files.size, 1); assert.equal(coordinator.claims.size, 0);
+  assert.equal(coordinator.calls.filter(call => call.action === "acquire").length, 1);
+  assert.equal(coordinator.calls.filter(call => call.action === "settle").length, 1);
+});
+
+test("admission waits for durable storage and survives a poll write already in progress", async t => {
+  const gate = heldOperation(t);
+  let blockedWrite = false;
+  const h = harness({ beforeResearchWrite: async (_records, number) => {
+    if (number === 3) { blockedWrite = true; await gate.promise; }
+  } });
+  const first = await h.client.start(job);
+  const polling = h.client.poll();
+  await waitForTest(() => blockedWrite, "poll reached its storage write");
+  let acknowledged = false;
+  const admitted = h.client.start(anotherJob).then(value => { acknowledged = true; return value; });
+  await new Promise(setImmediate);
+  assert.equal(acknowledged, false, "a queued storage operation is not a durable acknowledgement");
+  assert.equal(h.stored.jobTrackerResearchV1.length, 1);
+  gate.release(); const next = await admitted; await polling; await h.client.poll();
+  assert.equal(next.queued, true);
+  assert.deepEqual(h.stored.jobTrackerResearchV1.map(record => record.requestId).sort(), [first.requestId, next.requestId].sort());
+  assert.equal(h.stored.jobTrackerResearchV1.find(record => record.requestId === first.requestId).state, "saved");
+  assert.equal(h.calls.filter(call => call.options.method === "POST").length, 2);
+});
+
+test("a failed concurrent admission write never acknowledges or submits an undurable UUID", async t => {
+  const gate = heldOperation(t);
+  let reading = false;
+  const h = harness({ failResearchWriteAt: 3, getResponse: async () => { reading = true; await gate.promise; return { state: "researching" }; } });
+  const first = await h.client.start(job);
+  const polling = h.client.poll(); await waitForTest(() => reading, "poll reached its read");
+  await assert.rejects(independentAdmission(h.client.start(anotherJob)), /Research storage write failed/);
+  assert.equal(h.stored.jobTrackerResearchV1.length, 1);
+  gate.release(); await polling; await h.client.poll();
+  assert.deepEqual(h.stored.jobTrackerResearchV1.map(record => record.requestId), [first.requestId]);
+  assert.equal(h.calls.filter(call => call.options.method === "POST").length, 1);
+});
+
+test("clear cancels a stalled poll and admitted submissions without resurrecting the old generation", async t => {
+  const gate = heldOperation(t);
+  let reading = false;
+  const h = harness({ getResponse: async () => { reading = true; await gate.promise; return { state: "completed", completedAt: new Date().toISOString(), result }; } });
+  await h.client.start(job);
+  const polling = h.client.poll(); await waitForTest(() => reading, "poll reached its read");
+  const next = await independentAdmission(h.client.start(anotherJob)); assert.equal(next.queued, true);
+  const clearing = h.client.clear(); assert.equal(h.client.clear(), clearing, "concurrent clears share their cancellation boundary");
+  await assert.rejects(h.client.start({ ...anotherJob, company: "Third Example", jobId: "789" }), /queue was cleared/);
+  h.disconnect(); gate.release(); await polling; await clearing;
+  assert.equal(h.stored.jobTrackerResearchV1, undefined);
+  await h.client.poll(); assert.deepEqual(h.stored.jobTrackerResearchV1, []); assert.equal(h.saves.length, 0);
+  assert.equal(h.calls.filter(call => call.options.method === "POST").length, 1);
+  await assert.rejects(h.client.start(anotherJob), /Choose your ApplicantAlly/);
+  assert.deepEqual(h.stored.jobTrackerResearchV1, []);
+});
+
+test("a late accepted submission cannot recreate a queue after clear", async t => {
+  const gate = heldOperation(t);
+  const h = harness({ postReply: async () => { await gate.promise; } });
+  const starting = h.client.start(job);
+  await waitForTest(() => h.calls.some(call => call.options.method === "POST"), "submission reached its worker request");
+  assert.equal(h.stored.jobTrackerResearchV1.length, 1);
+  const clearing = h.client.clear();
+  gate.release(); assert.equal((await starting).status, "skipped"); await clearing;
+  assert.equal(h.stored.jobTrackerResearchV1, undefined);
+  await h.client.poll(); assert.deepEqual(h.stored.jobTrackerResearchV1, []); assert.equal(h.saves.length, 0);
+  assert.equal(h.calls.filter(call => call.options.method === "POST").length, 1);
+});
+
+test("clear waits for the original native write to settle before releasing its claim and never retries it", async t => {
+  const gate = heldOperation(t), coordinator = saveCoordinator(), files = new Map();
+  const h = harness({ destination: FILE_DESTINATION, coordinator, saveImpl: async (data, options) => {
+    await gate.promise; files.set(options.requestId, clone(data)); return { inserted: true };
+  } });
+  await h.client.start(job);
+  const polling = h.client.poll(); await waitForTest(() => h.saves.length === 1, "native save is in flight");
+  await independentAdmission(h.client.start(anotherJob));
+  const clearing = h.client.clear();
+  await new Promise(setImmediate);
+  assert.equal(coordinator.claims.size, 1); assert.equal(coordinator.calls.filter(call => call.action === "settle").length, 0);
+  gate.release(); await polling; await clearing;
+  assert.equal(h.saves.length, 1); assert.equal(files.size, 1); assert.equal(coordinator.claims.size, 0);
+  assert.equal(h.stored.jobTrackerResearchV1, undefined);
+  await h.client.poll(); assert.deepEqual(h.stored.jobTrackerResearchV1, []);
+  assert.equal(coordinator.calls.filter(call => call.action === "acquire").length, 1);
+  assert.equal(coordinator.calls.filter(call => call.action === "settle").length, 1);
+  assert.equal(h.calls.filter(call => call.options.method === "POST" && !call.url.endsWith("save-claim")).length, 1);
+});
+
+test("a destination changed during a stalled GET cancels old and newly admitted work before saving or submission", async t => {
+  const gate = heldOperation(t);
+  let reading = false;
+  const h = harness({ getResponse: async () => { reading = true; await gate.promise; return { state: "completed", completedAt: new Date().toISOString(), result }; } });
+  await h.client.start(job);
+  const polling = h.client.poll(); await waitForTest(() => reading, "poll reached its read");
+  const next = await independentAdmission(h.client.start(anotherJob)); assert.equal(next.queued, true);
+  h.changeSheet(); gate.release(); await polling; await h.client.poll();
+  assert.equal(h.saves.length, 0);
+  assert.equal(h.calls.filter(call => call.options.method === "POST").length, 1);
+  assert.equal(h.stored.jobTrackerResearchV1.length, 2);
+  assert.ok(h.stored.jobTrackerResearchV1.every(record => record.terminal && record.state === "cancelled"));
+  assert.ok(h.reports.some(report => /destination changed/.test(report.details.reason)));
+});
+
+for (const boundary of ["read", "write"]) test(`clear during admission's awaited storage ${boundary} prevents acknowledgement and resurrection`, async t => {
+  const processingGate = heldOperation(t), admissionGate = heldOperation(t);
+  let reading = false, blockAdmission = false, blocked = false;
+  const hold = async () => { if (blockAdmission) { blocked = true; await admissionGate.promise; } };
+  const h = harness({ beforeResearchRead: boundary === "read" ? hold : null,
+    beforeResearchWrite: boundary === "write" ? hold : null,
+    getResponse: async () => { reading = true; await processingGate.promise; return { state: "completed", completedAt: new Date().toISOString(), result }; } });
+  await h.client.start(job);
+  const polling = h.client.poll(); await waitForTest(() => reading, "poll reached its read");
+  blockAdmission = true;
+  const starting = h.client.start(anotherJob);
+  await waitForTest(() => blocked, "admission reached its storage boundary");
+  const rejected = assert.rejects(starting, /queue was cleared/);
+  const clearing = h.client.clear(); h.disconnect();
+  admissionGate.release(); await rejected;
+  blockAdmission = false; processingGate.release(); await polling; await clearing;
+  assert.equal(h.stored.jobTrackerResearchV1, undefined);
+  await h.client.poll(); assert.deepEqual(h.stored.jobTrackerResearchV1, []);
+  assert.equal(h.saves.length, 0); assert.equal(h.calls.filter(call => call.options.method === "POST").length, 1);
+});
+
+test("poll persistence does not resurrect terminal history removed by a concurrent admission", async t => {
+  const gate = heldOperation(t);
+  let reading = false;
+  const h = harness({ getResponse: async () => { reading = true; await gate.promise; return { state: "researching" }; } });
+  const first = await h.client.start(job);
+  h.stored.jobTrackerResearchV1 = [...Array.from({ length: 200 }, (_, index) => ({ requestId: `history-${index}`, terminal: true, state: "saved", createdAt: Date.now() })), ...h.stored.jobTrackerResearchV1];
+  const polling = h.client.poll(); await waitForTest(() => reading, "poll read its earlier history snapshot");
+  const next = await independentAdmission(h.client.start(anotherJob));
+  const admittedIds = h.stored.jobTrackerResearchV1.map(record => record.requestId);
+  assert.equal(admittedIds.length, 200); assert.ok(!admittedIds.includes("history-0")); assert.ok(!admittedIds.includes("history-1"));
+  gate.release(); await polling; await h.client.poll();
+  assert.deepEqual(h.stored.jobTrackerResearchV1.map(record => record.requestId), admittedIds);
+  assert.ok(admittedIds.includes(first.requestId)); assert.ok(admittedIds.includes(next.requestId));
+});
+
+test("parallel first model requests and capture admission use one durable authentication identity", async t => {
+  const gate = heldOperation(t);
+  let keyWrites = 0;
+  const h = harness({ beforeClientKeyWrite: async () => { keyWrites++; await gate.promise; } });
+  const catalog = h.client.getModels();
+  await waitForTest(() => keyWrites === 1, "the first authentication key reached storage");
+  const starting = h.client.start(job);
+  const otherCatalog = h.client.getModels();
+  await new Promise(setImmediate);
+  assert.equal(keyWrites, 1, "a pending key write cannot create a second identity");
+  gate.release(); await Promise.all([catalog, otherCatalog, starting]);
+  assert.equal(keyWrites, 1);
+  assert.ok(h.calls.length >= 3);
+  assert.ok(h.calls.every(call => call.options.headers["X-Job-Tracker-Client"] === h.stored.jobTrackerResearchClientV1));
+  assert.equal(h.calls.filter(call => call.options.method === "POST").length, 1);
+});
+
+test("a capture freezes its model pair before later preference changes during filesystem preflight", async t => {
+  const gate = heldOperation(t);
+  let checking = false;
+  const h = harness({ stored: { jobTrackerResearchModelV1: "session-model-alpha", jobTrackerResearchEffortV1: "high" },
+    beforeStatus: async () => { if (!checking) { checking = true; await gate.promise; } } });
+  const starting = h.client.start(job);
+  await waitForTest(() => checking, "capture reached its filesystem preflight");
+  await h.client.setModel("session-model-beta");
+  gate.release(); const started = await starting;
+  const record = h.stored.jobTrackerResearchV1.find(value => value.requestId === started.requestId);
+  assert.equal(record.model, "session-model-alpha"); assert.equal(record.reasoningEffort, "high");
+  assert.equal(h.stored.jobTrackerResearchModelV1, "session-model-beta");
+  const submitted = JSON.parse(h.calls.find(call => call.options.method === "POST").options.body);
+  assert.equal(submitted.model, "session-model-alpha"); assert.equal(submitted.reasoningEffort, "high");
 });

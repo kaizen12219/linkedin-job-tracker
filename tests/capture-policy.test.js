@@ -152,12 +152,13 @@ test("Senior JavaScript Engineer and .NET Developer require GPT duties evidence 
   }
 });
 
-test("all six engineering families require explicit classification backed by captured duties", () => {
+test("all engineering families require explicit classification backed by captured duties", () => {
   const families = [
     ["Software Engineer", "software-development", "Implement software applications and maintain production services."],
     ["Frontend Developer", "web-development", "Build accessible web interfaces and automated frontend tests."],
     ["Android Developer", "mobile-development", "Develop Android applications and maintain their mobile release pipeline."],
     ["SRE", "infrastructure-engineering", "Build deployment automation and manage cloud infrastructure through code."],
+    ["Data Engineer", "data-engineering", "Build production data pipelines, warehouse models and automated data quality checks."],
     ["ML Engineer", "data-ai-engineering", "Implement machine learning pipelines and deploy production model services."],
     ["SDET", "test-automation", "Develop automated software testing frameworks and integration tests."]
   ];
@@ -230,6 +231,70 @@ test("explicit fully remote offers allow the remote check without accepting remo
     assert.ok(policy.verifiedJob(target, { ...result, fullyRemote: true, remoteEvidence: description }), description);
   }
   assert.equal(policy.remoteSkipReason({ ...job, workplaceType: "remote", description: "A job description." }), "");
+});
+
+test("unknown workplace labels accept clear work-mode titles using the complete captured title as evidence", () => {
+  for (const title of ["Senior ERP (Workday) Engineer - Remote", "Senior Engineer - Remote (US)",
+    "Remote Senior Software Engineer", "Remote Desktop Engineer - Remote", "Software Engineer (Fully Remote)",
+    "Software Engineer | 100% Remote", "Software Developer (Work From Home)", "Software Engineer - Work-from-anywhere",
+    "Software Engineer – WFH", "Telecommuting Software Engineer", "Telework Software Engineer", "Software Engineer - Remote-only"]) {
+    assert.equal(policy.titleOffersRemoteWork(title), true, title);
+    for (const workplaceType of ["unknown", "", undefined]) {
+      const target = { ...job, title, workplaceType, description: duties, isEasyApply: false };
+      const findings = { ...result, title, application: undefined, fullyRemote: true, remoteEvidence: title };
+      assert.equal(policy.remoteSkipReason(target), "", `${workplaceType}: ${title}`);
+      assert.equal(policy.remoteEvidenceSource(target, title), "title");
+      assert.equal(policy.verifiedRemote(target, findings), true);
+      const saved = policy.verifiedJob(target, findings);
+      assert.ok(saved, title);
+      assert.ok(saved.info.includes(`Fully remote confirmed from job title: ${title}`));
+      assert.equal(policy.verifiedJob(target, { ...findings, fullyRemote: false }), null);
+      assert.equal(policy.verifiedJob(target, { ...findings, remoteEvidence: "Remote" }), null);
+      assert.equal(policy.verifiedJob(target, { ...findings, remoteEvidence: "Invented fully remote title" }), null);
+    }
+  }
+});
+
+test("remote subjects, negation, conditional modes and conflicting titles cannot use title-only remote evidence", () => {
+  for (const title of ["Remote Sensing Engineer", "Software Engineer - Remote Sensing", "Remote Desktop Engineer",
+    "Remote Access Software Engineer", "Remote Monitoring Engineer", "Software Engineer - Not Remote", "Not Fully Remote Software Engineer",
+    "Software Engineer - Non-Remote", "Software Engineer - Remote not available", "Software Engineer - Remote only after probation",
+    "Software Engineer - Remote may become available", "Senior Engineer - Remote possible", "Senior Engineer - Remote if approved",
+    "Senior Engineer - Remote subject to client approval", "Remote Senior Software Engineer - Not Remote",
+    "Software Engineer - Remote-friendly", "Remote-first Software Engineer",
+    "Software Engineer - Hybrid / Remote", "Software Engineer - Remote or On-site", "Software Engineer - Remote / In Office"]) {
+    assert.equal(policy.titleOffersRemoteWork(title), false, title);
+    const target = { ...job, title, description: duties, workplaceType: "unknown", isEasyApply: false };
+    const findings = { ...result, title, application: undefined, fullyRemote: true, remoteEvidence: title };
+    assert.equal(policy.remoteEvidenceSource(target, title), "", title);
+    assert.equal(policy.verifiedRemote(target, findings), false, title);
+    assert.equal(policy.verifiedJob(target, findings), null, title);
+  }
+});
+
+test("title fallback never overrides Hybrid/On-site labels or mandatory office attendance", () => {
+  const title = "Senior ERP (Workday) Engineer - Remote";
+  const findings = { ...result, title, application: undefined, fullyRemote: true, remoteEvidence: title };
+  for (const workplaceType of ["hybrid", "on-site", "unrecognized"]) {
+    const target = { ...job, title, description: duties, workplaceType, isEasyApply: false };
+    assert.equal(policy.verifiedJob(target, findings), null, workplaceType);
+  }
+  for (const attendance of ["You must attend the office two days per week.", "Office attendance is required.",
+    "Work in the office 2 days per week.", "This role is not remote.", "This is not a fully remote role.",
+    "No remote work.", "Remote work is unavailable.", "Remote working is not offered.", "This role is hybrid.",
+    "This is an on-site position.", "Workplace: Hybrid", "Location: Onsite"]) {
+    const target = { ...job, title, description: `${duties} ${attendance}`, workplaceType: "unknown", isEasyApply: false };
+    assert.equal(policy.verifiedJob(target, findings), null, attendance);
+  }
+  const hybrid = { ...job, title, description: `${duties} This position is fully remote.`, workplaceType: "hybrid", isEasyApply: false };
+  assert.equal(policy.remoteEvidenceSource(hybrid, "This position is fully remote."), "description");
+  assert.ok(policy.verifiedJob(hybrid, { ...findings, remoteEvidence: "This position is fully remote." }));
+  for (const optional of ["No mandatory office attendance.", "Office attendance is optional.",
+    "We do not require office attendance.", "Develop hybrid cloud applications and remote monitoring software.",
+    "No remote desktop support is required.", "No remote access to production systems."]) {
+    const target = { ...job, title, description: `${duties} ${optional}`, workplaceType: "unknown", isEasyApply: false };
+    assert.ok(policy.verifiedJob(target, findings), optional);
+  }
 });
 test("a published application email qualifies without a URL and preserves the reference URL", () => {
   const saved = policy.verifiedJob(job, { ...result, application: undefined, emails: [email] });

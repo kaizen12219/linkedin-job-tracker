@@ -240,12 +240,15 @@
     if (!selection) return;
     if (Date.now() > selection.expiresAt) {
       captureSelection = null;
-      void reportNotSaved(selection.record, { code: "DETAILS_NOT_CONFIRMED", verificationReason: selection.failureReason });
+      const reason = selection.descriptionPending ? "The selected LinkedIn job description did not finish loading within 90 seconds."
+        : `${selection.failureReason} Verification timed out after 90 seconds.`;
+      void reportNotSaved(selection.record, { code: "DETAILS_NOT_CONFIRMED", verificationReason: reason });
       clickDismissButton(selection.record);
       return;
     }
-    const waitForDetails = (reason) => {
+    const waitForDetails = (reason, descriptionPending = false) => {
       selection.failureReason = reason;
+      selection.descriptionPending = descriptionPending;
       selection.stableValue = "";
       scheduleCapture(500);
     };
@@ -262,19 +265,21 @@
     }
     if (!job.description?.trim()) {
       prepareCollectionDetails(record);
-      waitForDetails("The selected LinkedIn job description is still loading or unreadable."); return;
+      waitForDetails("The selected LinkedIn job description is still loading or unreadable.", true); return;
     }
+    selection.descriptionPending = false;
     if (job.applicationsAvailable === false && !job.applicationsClosed) { waitForDetails("The selected LinkedIn job has no ready Apply control."); return; }
     // Header and description can update separately. Wait for changed text;
     // replacing a DOM node alone cannot authorize the previous job's body.
     const freshDescription = window.LinkedInJobCollector?.descriptionIsCurrent?.(job, selection.previousJob) ??
       !(String(selection.previousId) !== String(cardId) && selection.previousDescription && job.description === selection.previousDescription);
-    if (!freshDescription) {
+    if (!freshDescription && !verifiedPublicDescription(job, record)) {
       prepareCollectionDetails(record);
       waitForDetails("The selected LinkedIn job still shows the previous job's description."); return;
     }
     const stableValue = JSON.stringify([job.jobId, job.company, job.title, job.description, job.workplaceType, job.isEasyApply, job.applicationsClosed]);
-    if (selection.stableValue !== stableValue) { selection.stableValue = stableValue; selection.stableAt = Date.now(); scheduleCapture(500); return; }
+    if (selection.stableValue !== stableValue) { selection.failureReason = "The selected LinkedIn details did not remain stable before capture.";
+      selection.stableValue = stableValue; selection.stableAt = Date.now(); scheduleCapture(500); return; }
     if (Date.now() - selection.stableAt < 500) { scheduleCapture(500); return; }
     if (captureSelection !== selection || capturedJobs.has(record.identity)) return;
     captureSelection = null;
@@ -303,6 +308,9 @@
     if (code === "DETAILS_NOT_CONFIRMED") {
       try {
         const diagnostics = window.LinkedInJobScraper?.descriptionDiagnostics?.(document) || {};
+        diagnostics.selectedCard = { connected: record.card.isConnected, sameIdentity: sameJob(record),
+          state: record.card.getAttribute("data-kai-flow-job-state"), ariaHidden: record.card.getAttribute("aria-hidden"),
+          ariaDisabled: record.card.getAttribute("aria-disabled"), collectionOwned: !!ownCollectionSelection(record) };
         const fallback = publicDescriptions.get(jobId);
         if (fallback) diagnostics.publicDescription = { state: fallback.state, attempts: fallback.attempts, ...(fallback.error ? { error: fallback.error } : {}) };
         if (diagnostics) snapshot.descriptionDiagnostics = JSON.stringify(diagnostics).slice(0, 6000);
@@ -457,8 +465,13 @@
     const dismissedBySelection = ownCollectionSelection(record)?.dismissed === true;
     // The selected card's own X is expected. It can turn grey or disappear
     // while its details finish loading; that must not cancel its one save.
-    if ((card.isConnected ? !sameJob(record) : !dismissedBySelection) || !record.captureId || !record.company || !record.title ||
-      capturedJobs.has(record.identity) || ["duplicate", "banned"].includes(card.getAttribute("data-kai-flow-job-state")) ||
+    const sameCard = sameJob(record);
+    if (!record.captureId || !record.company || !record.title || capturedJobs.has(record.identity)) return false;
+    // LinkedIn virtualizes its results list, including a card whose details we
+    // already selected. Only the still-owned exact details can replace that
+    // list-node proof; an unrelated/recycled node never supplies job data.
+    if (!sameCard && !dismissedBySelection) return ownedRenderedDetails(record);
+    if (["duplicate", "banned"].includes(card.getAttribute("data-kai-flow-job-state")) ||
       (!dismissedBySelection && (attemptedJobs.has(record.identity) || card.getAttribute("aria-disabled") === "true" || card.getAttribute("aria-hidden") === "true" ||
         card.querySelector("button[aria-label^='Undo' i]") ||
         /we (?:won['’]t|will not) recommend this job anymore|job (?:has been|was) dismissed/iu.test(card.innerText || card.textContent || "")))) return false;
@@ -472,6 +485,23 @@
   const publicDescriptions = new Map();
   const sameDescriptionIdentity = (left, right) => String(left?.jobId) === String(right?.jobId || right?.captureId) &&
     companyKey(left?.company) === companyKey(right?.company) && titlesMatch(left?.title, right?.title);
+  function ownedRenderedDetails(record) {
+    const selected = ownCollectionSelection(record);
+    if (!selected || !collection?.running() || selected.runId !== collectionId ||
+      selected.searchKey !== window.LinkedInJobCollector.searchKey(window.location.href) || attemptedJobs.has(record.identity)) return false;
+    // Read the selected header independently. A changed search URL or cached
+    // public body alone cannot prove that this is still our selected posting.
+    const job = scrapeCollectionJob();
+    return job?.jobIdSource === "details" && sameDescriptionIdentity(job, record);
+  }
+  function verifiedPublicDescription(job, record) {
+    const entry = publicDescriptions.get(String(record.captureId));
+    const owner = publicDescriptionOwner(record);
+    if (!owner || !publicDescriptionOwnerActive(owner) || entry?.owner !== owner.selection || entry.state !== "verified" ||
+      Date.now() - entry.verifiedAt >= 300000 || job?.jobIdSource === "query" ||
+      !sameDescriptionIdentity(entry.job, record) || !sameDescriptionIdentity(job, record)) return false;
+    return !!cleanText(job.description) && cleanText(job.description) === cleanText(entry.job.description);
+  }
   function publicDescriptionOwner(record) {
     const selected = ownCollectionSelection(record);
     if (selected && collection?.running()) return { selection: selected, runId: collectionId };
@@ -544,10 +574,25 @@
     }
   }
   function collectionDetailFailure(record) {
-    if (!activeCollectionCard(record)) return "The selected LinkedIn card is missing, changed, or filtered.";
+    if (!activeCollectionCard(record)) {
+      if (ownCollectionSelection(record) && !sameJob(record)) {
+        const rendered = scrapeCollectionJob();
+        if (rendered?.jobIdSource === "details" && !sameDescriptionIdentity(rendered, record))
+          return "The selected LinkedIn card was removed or recycled, and the rendered detail ID, company or title identifies another job.";
+        return "The selected LinkedIn card was removed or recycled before matching rendered details could confirm its identity.";
+      }
+      if (capturedJobs.has(record.identity)) return "The selected LinkedIn job was already submitted from this page.";
+      if (attemptedJobs.has(record.identity) || record.card.getAttribute("aria-disabled") === "true" || record.card.querySelector("button[aria-label^='Undo' i]"))
+        return "The selected LinkedIn result card was dismissed or disabled before capture.";
+      if (record.card.getAttribute("aria-hidden") === "true") return "The selected LinkedIn result card was hidden or filtered before capture.";
+      if (sameJob(record)) return "The selected LinkedIn result card is no longer displayed and its continued selection could not be confirmed.";
+      return "The selected LinkedIn result card is no longer available for capture.";
+    }
     const job = scrapeCollectionJob();
     if (!job) return collectionScrapeError;
-    if (job.jobIdSource === "query" || String(job.jobId) !== String(record.captureId)) return "The rendered LinkedIn detail ID does not match the selected job.";
+    if (!job.jobId || job.jobIdSource === "query") return "The selected LinkedIn details have not exposed a rendered job ID yet.";
+    if (String(job.jobId) !== String(record.captureId)) return "The rendered LinkedIn detail ID identifies another job.";
+    if (!job.company?.trim() || !job.title?.trim()) return "The selected LinkedIn details are missing a readable company or title.";
     if (companyKey(job.company) !== companyKey(record.company) || !titlesMatch(job.title, record.title)) return "The rendered LinkedIn company or title does not match the selected card.";
     if (!job.description?.trim()) return "The selected LinkedIn job description is not readable yet.";
     if (job.applicationsAvailable === false && !job.applicationsClosed) return "The selected LinkedIn job has no ready Apply control.";
@@ -696,6 +741,7 @@
       wait: waitForCollection,
       cards: () => readableCards().map((record) => ({ ...record, id: record.captureId })),
       activeCard: activeCollectionCard,
+      descriptionVerified: verifiedPublicDescription,
       titleMatches: titlesMatch,
       async notSaved(record, outcome, runId) {
         const selected = ownCollectionSelection(record);
@@ -722,7 +768,8 @@
         const link = record.card.querySelector("a[href*='/jobs/view/']");
         const target = !record.card.matches("[role='button']") && link && visibleElement(link) &&
           (!link.getAttribute("target") || link.getAttribute("target") === "_self") ? link : record.card;
-        collectionSelection = { record, dismissed: false };
+        collectionSelection = { record, dismissed: false, runId: collectionId,
+          searchKey: window.LinkedInJobCollector.searchKey(window.location.href) };
         collectionColumnBounds = record.card.getBoundingClientRect();
         collectionSelecting = true;
         try { target.click(); } finally { collectionSelecting = false; }
@@ -772,8 +819,9 @@
         if (!response?.ok) throw new Error(response?.error?.message || "Collection progress could not be saved.");
         if (response.result?.stopped) collection.stop();
       },
-      async finished(runId) {
-        await collectionMessage({ type: "KAI_TRACKER_RUN_END", runId });
+      async finished(runId, reason, state) {
+        await collectionMessage({ type: "KAI_TRACKER_RUN_END", runId, reason, counts: state?.counts,
+          visitedCount: state?.visited?.length || 0, hidden: document.hidden });
         if (collectionId === runId) collectionSelection = null;
         // Resume native duplicate/banned dismissal only after the paced run.
         setTimeout(() => scheduleDismissal(), 0);

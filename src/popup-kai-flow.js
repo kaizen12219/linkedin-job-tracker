@@ -9,7 +9,11 @@ const researchEffortSelect = document.querySelector("#researchEffort");
 const researchModelStatus = document.querySelector("#researchModelStatus");
 const refreshResearchModelsButton = document.querySelector("#refreshResearchModels");
 const startResearchButton = document.querySelector("#startResearch");
+const signInResearchButton = document.querySelector("#signInResearch");
+const researchAuthStatus = document.querySelector("#researchAuthStatus");
+const researchAuthHelp = document.querySelector("#researchAuthHelp");
 const connectionEl = document.querySelector("#connectionStatus");
+const collectionOutcomeEl = document.querySelector("#collectionOutcome");
 const statusEl = document.querySelector("#status");
 const duplicateEl = document.querySelector("#duplicate");
 const jsonEl = document.querySelector("#json");
@@ -38,32 +42,139 @@ let optionsVersion = 0;
 let connectionState = "unconfigured";
 let duplicateTimer;
 let researchModelsVersion = 0;
+let researchModelsLoadingVersion = 0;
 let researchModelsLoaded = false;
 let researchModelSaving = false;
 let researchWorkerStarting = false;
 let selectedResearchModel = "";
 let selectedResearchEffort = "";
 let researchModelCatalog = null;
+let researchAuthState = "unknown";
+let researchAuthStarting = false;
+let researchAuthVersion = 0;
+let researchAuthTimer;
+let popupClosed = false;
 
 document.addEventListener("DOMContentLoaded", () => {
   void loadBannedCompanies();
   void loadResearchModels();
+  void loadResearchAuth();
   void loadOptions();
   void scrapeCurrentTab();
 });
 
-refreshResearchModelsButton.addEventListener("click", () => void loadResearchModels());
+refreshResearchModelsButton.addEventListener("click", () => {
+  if (researchModelSaving || researchWorkerStarting || researchAuthStarting) return;
+  void loadResearchModels();
+  void loadResearchAuth();
+});
 startResearchButton.addEventListener("click", () => void startResearchWorker());
+signInResearchButton.addEventListener("click", () => void signInResearch());
+document.addEventListener("visibilitychange", () => {
+  clearTimeout(researchAuthTimer);
+  if (!document.hidden && !popupClosed && !researchAuthStarting) void loadResearchAuth();
+});
+window.addEventListener("unload", () => {
+  popupClosed = true;
+  ++researchAuthVersion;
+  clearTimeout(researchAuthTimer);
+});
 researchModelSelect.addEventListener("change", async () => {
-  if (researchModelSaving || researchWorkerStarting || !researchModelsLoaded) return;
+  if (researchModelSaving || researchWorkerStarting || researchAuthStarting || !researchModelsLoaded) return;
   const model = researchModelSelect.value;
   await saveResearchPreference({ type: "KAI_TRACKER_RESEARCH_MODEL_SET", model }, "AI model and reasoning level");
 });
 researchEffortSelect.addEventListener("change", async () => {
-  if (researchModelSaving || researchWorkerStarting || !researchModelsLoaded) return;
+  if (researchModelSaving || researchWorkerStarting || researchAuthStarting || !researchModelsLoaded) return;
   const reasoningEffort = researchEffortSelect.value;
   await saveResearchPreference({ type: "KAI_TRACKER_RESEARCH_EFFORT_SET", reasoningEffort }, "Reasoning level");
 });
+
+function scheduleResearchAuthPoll() {
+  clearTimeout(researchAuthTimer);
+  if (researchAuthState === "pending" && !researchAuthStarting && !researchWorkerStarting && !popupClosed && !document.hidden) {
+    researchAuthTimer = setTimeout(() => void loadResearchAuth(), 2000);
+  }
+}
+
+async function applyResearchAuth(result, { reloadModels = false, refreshModels = true } = {}) {
+  if (!["signed_in", "signed_out", "pending", "failed"].includes(result?.state)) {
+    throw new Error("The research sign-in status could not be confirmed. Try again.");
+  }
+  const previousState = researchAuthState;
+  researchAuthState = result.state;
+  clearTimeout(researchAuthTimer);
+  if (result.state === "signed_in") {
+    researchAuthStatus.textContent = "Signed in with ChatGPT.";
+    updateResearchControls();
+    // An earlier catalog read may have checked the account before login
+    // completed. Refresh again after this confirmed transition.
+    if (refreshModels && (reloadModels || ["pending", "failed", "signed_out"].includes(previousState) ||
+      (previousState === "unknown" && !researchModelsLoaded && researchModelsLoadingVersion !== researchModelsVersion))) await loadResearchModels();
+  } else if (result.state === "pending") {
+    researchAuthStatus.textContent = "Finish signing in on the browser page. Your models will load automatically when you return.";
+    if (!researchModelsLoaded) researchModelStatus.textContent = "Finish signing in to load the research models.";
+    scheduleResearchAuthPoll();
+  } else if (result.state === "signed_out") {
+    researchAuthStatus.textContent = "Sign in with ChatGPT to use AI research and load your models.";
+  } else {
+    researchAuthStatus.textContent = typeof result.error === "string" && result.error
+      ? result.error : "Sign-in did not finish. Click Sign in with ChatGPT to try again.";
+  }
+  updateResearchControls();
+}
+
+async function loadResearchAuth({ duringRecovery = false, refreshModels = true } = {}) {
+  if (popupClosed || document.hidden || researchAuthStarting || (researchWorkerStarting && !duringRecovery)) return;
+  const version = ++researchAuthVersion;
+  clearTimeout(researchAuthTimer);
+  try {
+    const result = await request({ type: "KAI_TRACKER_RESEARCH_AUTH" });
+    if (version !== researchAuthVersion || popupClosed) return;
+    await applyResearchAuth(result, { refreshModels });
+  } catch (error) {
+    if (version !== researchAuthVersion || popupClosed) return;
+    researchAuthState = "failed";
+    researchAuthStatus.textContent = error.message;
+    clearTimeout(researchAuthTimer);
+    updateResearchControls();
+  }
+}
+
+async function signInResearch() {
+  if (researchAuthStarting || researchWorkerStarting || researchModelSaving || researchAuthState === "signed_in" || popupClosed) return;
+  researchAuthStarting = true;
+  const version = ++researchAuthVersion;
+  ++researchModelsVersion;
+  clearTimeout(researchAuthTimer);
+  researchAuthStatus.textContent = "Connecting research and opening the secure ChatGPT sign-in page…";
+  if (!researchModelsLoaded) researchModelStatus.textContent = "Connecting research for secure ChatGPT sign-in…";
+  updateResearchControls();
+  let result;
+  try {
+    result = await request({ type: "KAI_TRACKER_RESEARCH_SIGN_IN" });
+    if (version !== researchAuthVersion || popupClosed) return;
+  } catch (error) {
+    if (version !== researchAuthVersion || popupClosed) return;
+    researchAuthState = "failed";
+    researchAuthStatus.textContent = error.message;
+    if (!researchModelsLoaded) researchModelStatus.textContent = error.message;
+  } finally {
+    researchAuthStarting = false;
+    if (!popupClosed) {
+      renderResearchSelection();
+      updateResearchControls();
+    }
+  }
+  if (!result || version !== researchAuthVersion || popupClosed) return;
+  try {
+    await applyResearchAuth(result, { reloadModels: true });
+  } catch (error) {
+    researchAuthState = "failed";
+    researchAuthStatus.textContent = error.message;
+    updateResearchControls();
+  }
+}
 
 async function saveResearchPreference(message, label) {
   researchModelSaving = true;
@@ -115,39 +226,55 @@ function renderResearchSelection() {
 }
 
 function updateResearchControls() {
-  const blocked = researchModelSaving || researchWorkerStarting;
-  researchModelSelect.disabled = blocked || !researchModelsLoaded;
-  researchEffortSelect.disabled = blocked || !researchModelsLoaded || (!availableResearchEfforts().length && !selectedResearchEffort);
-  refreshResearchModelsButton.disabled = blocked;
+  const blocked = researchModelSaving || researchWorkerStarting || researchAuthStarting;
+  const loadingCatalog = researchModelsLoadingVersion !== 0 && researchModelsLoadingVersion === researchModelsVersion;
+  researchModelSelect.disabled = blocked || loadingCatalog || !researchModelsLoaded;
+  researchEffortSelect.disabled = blocked || loadingCatalog || !researchModelsLoaded || (!availableResearchEfforts().length && !selectedResearchEffort);
+  refreshResearchModelsButton.disabled = blocked || loadingCatalog;
   startResearchButton.disabled = blocked;
+  signInResearchButton.disabled = blocked || researchAuthState === "signed_in";
+  signInResearchButton.textContent = researchAuthStarting ? "Opening sign-in…"
+    : researchAuthState === "signed_in" ? "Signed in with ChatGPT"
+    : researchAuthState === "pending" ? "Open sign-in page" : "Sign in with ChatGPT";
+  researchAuthHelp.hidden = researchAuthState === "signed_in";
 }
 
 async function startResearchWorker() {
-  if (researchWorkerStarting || researchModelSaving) return;
+  if (researchWorkerStarting || researchModelSaving || researchAuthStarting) return;
   researchWorkerStarting = true;
   ++researchModelsVersion;
+  ++researchAuthVersion;
+  clearTimeout(researchAuthTimer);
   updateResearchControls();
   startResearchButton.textContent = "Starting…";
   researchModelStatus.textContent = "Starting the research worker…";
+  researchAuthStatus.textContent = "Connecting research and checking ChatGPT sign-in…";
   try {
     await request({ type: "KAI_TRACKER_RESEARCH_START" });
+    if (popupClosed) return;
+    // Check the recovered worker's account before fetching its catalog. An old
+    // pre-reconnect auth reply cannot restore an obsolete offline/login state.
+    await loadResearchAuth({ duringRecovery: true, refreshModels: false });
     await loadResearchModels({ duringRecovery: true });
   } catch (error) {
+    if (popupClosed) return;
     researchModelStatus.textContent = error.message;
+    researchAuthState = "failed";
+    researchAuthStatus.textContent = error.message;
   } finally {
     researchWorkerStarting = false;
     startResearchButton.textContent = "Start / reconnect research";
     renderResearchSelection();
     updateResearchControls();
+    scheduleResearchAuthPoll();
   }
 }
 
 async function loadResearchModels({ duringRecovery = false } = {}) {
-  if (researchModelSaving || (researchWorkerStarting && !duringRecovery)) return;
+  if (researchModelSaving || researchAuthStarting || (researchWorkerStarting && !duringRecovery)) return;
   const version = ++researchModelsVersion;
-  researchModelSelect.disabled = true;
-  researchEffortSelect.disabled = true;
-  refreshResearchModelsButton.disabled = true;
+  researchModelsLoadingVersion = version;
+  updateResearchControls();
   researchModelStatus.textContent = "Loading the signed-in session’s models…";
   try {
     const catalog = await request({ type: "KAI_TRACKER_RESEARCH_MODELS" });
@@ -177,6 +304,7 @@ async function loadResearchModels({ duringRecovery = false } = {}) {
     researchModelStatus.textContent = error.message;
   } finally {
     if (version === researchModelsVersion) {
+      researchModelsLoadingVersion = 0;
       updateResearchControls();
     }
   }
@@ -339,6 +467,16 @@ async function loadOptions(refresh = true) {
     const currentStatus = await request({ type: "KAI_TRACKER_STATUS" });
     if (version !== optionsVersion) return;
     renderSheetStatus(currentStatus);
+    const latestOutcomes = new Map();
+    for (const outcome of (Array.isArray(currentStatus.collectionOutcomes) ? currentStatus.collectionOutcomes : []).slice().reverse()) {
+      if (!["linkedin", "jobright"].includes(outcome?.sourceSite) || latestOutcomes.has(outcome.sourceSite) || typeof outcome.reason !== "string") continue;
+      const reason = outcome.sourceSite === "jobright"
+        ? outcome.reason.replace(/\s+Detail route: (?:true|false); collapsed list: (?:true|false);[\s\S]*$/u, "")
+        : outcome.reason;
+      latestOutcomes.set(outcome.sourceSite, `Last ${outcome.sourceSite === "jobright" ? "Jobright" : "LinkedIn"} run: ${reason.slice(0, 500)}`);
+    }
+    collectionOutcomeEl.textContent = [...latestOutcomes.values()].join("\n");
+    collectionOutcomeEl.hidden = latestOutcomes.size === 0;
     if (!configured) {
       return;
     }
@@ -393,11 +531,10 @@ function applyProfiles(result, selected) {
   const region = JobProfileRouting.jobRegion(latestPayload);
   if (region) {
     try {
-      const routing = JobProfileRouting.snapshot(latestPayload, result);
-      if (region === "us" && !captureProfile) {
-        profileSelect.append(new Option("Automatic · Kevin Lee or Jagjeet Wani (US)", JobProfileRouting.AUTOMATIC));
-        selected = JobProfileRouting.AUTOMATIC;
-      } else selected = captureProfile || JobProfileRouting.choose(latestPayload, routing).profile;
+      if (region === "us") {
+        if (!captureProfile) profileSelect.append(new Option("Automatic · best matching enabled profile (US)", JobProfileRouting.AUTOMATIC));
+        selected = captureProfile || JobProfileRouting.AUTOMATIC;
+      } else selected = captureProfile || JobProfileRouting.choose(latestPayload, JobProfileRouting.snapshot(latestPayload, result)).profile;
     } catch (error) { automaticProfileError = error.message; selected = ""; setStatus(error.message); }
   } else if (selected && !profiles.includes(selected)) {
     profileSelect.append(new Option(`${selected} — unavailable`, selected));
@@ -594,7 +731,7 @@ function validProfile() {
 function selectedProfileValue() { return profileSelect.value === JobProfileRouting.AUTOMATIC ? "" : profileSelect.value; }
 function capturedStatus() {
   const region = JobProfileRouting.jobRegion(latestPayload);
-  return region === "us" ? "Job captured. Research will select Kevin Lee or Jagjeet Wani from the experience requirements."
+  return region === "us" ? "Job captured. Research will choose the most relevant enabled profile that meets the overall required years of experience."
     : region ? "Job captured. Profile selected from the job-search location." : "Job captured. Profile is optional.";
 }
 

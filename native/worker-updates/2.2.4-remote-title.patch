@@ -1,0 +1,145 @@
+diff --git a/job-research.js b/job-research.js
+index 9035c8f..0d41093 100644
+--- a/job-research.js
++++ b/job-research.js
+@@ -161,6 +161,8 @@ ARCHITECT SCOPE: Architect alone does not establish Lead, Staff or above-Senior
+ For a Salesforce Developer, required Salesforce platform experience together with an explicit full-stack .NET/C# engineering preference supports software-development. Salesforce Loyalty Cloud, Commerce Cloud, CRM or another business domain does not turn a developer position into sales, marketing, support or administration. A preferred secondary stack need not be the primary platform. Quote the actual substantive qualification passage as role.evidence (24–2000 characters); explain the developer context without inventing duties. Do not infer entry-level or an unclear level solely from a brief description or missing years; assess the professional role context while retaining every actual entry-level, Lead and above-Senior exclusion.
+ The distinction is role context plus engineering capability, not a keyword match. A bare technology list without development-role context, end-user CRM usage, account administration or configuration-only support does not establish software engineering. Before skipping for missing duties, reread the engineering qualifications and recruiter notes with the title: absence of duty verbs or a Responsibilities heading is not a rejection reason when those passages establish development work. If the whole description instead establishes administration/support or still lacks substantive engineering evidence, skip with that specific reason.`;
+ 
++const REMOTE_WORK_EVIDENCE = "REMOTE WORK EVIDENCE: The captured Remote workplace label retains its existing remote-work acceptance. For an unknown, missing or empty workplace label, affirmative Remote work-mode wording in the captured job title qualifies when the description has no required office attendance. For example, \"Senior ERP (Workday) Engineer - Remote\" is affirmative title evidence even if the description does not repeat Remote. Set fullyRemote=true and use the exact FULL captured title as remoteEvidence, not just the word Remote or a title substring. Alternatively, an exact description quote explicitly offering fully remote work can qualify. For Hybrid or On-site workplace labels, the title alone never overrides the label: require an exact description quote explicitly offering fully remote work without mandatory office attendance. Required office attendance, hybrid/on-site arrangements, negated remote wording, conditional/future remote possibilities, remote product names and benefits for other remote employees do not establish a remote work mode. If unclear or unsuitable, call the tool with decision=skip and STOP before contact or application-route research. These remote checks do not override role, seniority, experience or application-route requirements.";
++
+ function needsExperience(job) { return job.profileRoutingVersion === ProfileRouting.VERSION && ProfileRouting.jobRegion(job) === "us"; }
+ function experienceInstructions(job) {
+   if (!needsExperience(job)) return "";
+@@ -201,7 +203,8 @@ ROLE-ONLY EXAMPLES (continue the separate seniority, remote, experience and appl
+ 
+ ${experienceInstructions(record.job)}
+ 
+-ONLY AFTER the role qualifies, check remote work. The captured workplace label is ${record.job.workplaceType}. If it is Hybrid, On-site, or unknown, save only if THIS job description explicitly offers fully remote work with no mandatory office attendance. Quote the exact supporting description text as remoteEvidence. Flexible hours, work-from-home days, a remote company, and optional future remote possibilities do not prove fully remote work. If unclear or unsuitable, call the tool with decision=skip and STOP; do not research contacts.
++ONLY AFTER the role qualifies, check remote work. The captured workplace label is ${record.job.workplaceType}.
++${REMOTE_WORK_EVIDENCE}
+ 
+ If isEasyApply is false, passing BOTH role classification and the remote check is enough: call complete_job_capture with decision=save and role evidence. If isEasyApply is true, find at least one usable route:
+ 1. A currently active, FREE direct application URL for the EXACT company and role title below. Prefer the employer's careers site or authorized ATS. Open the page and verify the actual application form or apply control, exact title, exact employer, applications still open, and no payment, application fee, paid subscription or paywall. Follow redirects and exclude all LinkedIn and Jobright URLs, wrappers redirecting to either portal, expired jobs, similar titles and generic careers/search pages. Search snippets or an Apply button on a paid aggregator are insufficient. Set application.route=web, describe the observed open form in application.evidence, and match application.company/title to the captured job; applicationsOpen and free must be true. Use the verified final destination.
+@@ -625,7 +628,7 @@ export class JobResearchService {
+           if (roleSkipReason) throw fail(`${roleSkipReason} Return decision=skip instead.`);
+           if (!CapturePolicy.verifiedRole(record.job, verified)) throw fail("The result lacks software engineering role evidence. Classify the title and full description FIRST; supply role={eligible:true,category:<software-development|web-development|mobile-development|infrastructure-engineering|data-ai-engineering|test-automation>,evidence:<exact 24–2000 character description quote establishing engineering work or role-specific engineering qualifications>}, or return decision=skip if unclear, above Senior or excluded. Work described under Required or Qualifications also counts. Substantive full-stack, .NET/C#, Salesforce or low-code application qualifications and code-base/full-stack maintenance or diagnosis count in an engineering or hands-on application-architecture role without feature-building verbs. Select the category from the work, not the title; a Cloud Engineer can perform software-development maintenance. Architect alone does not establish Lead/Staff+; bare tool familiarity or administration/support does not establish engineering.");
+           if (needsExperience(record.job) && !ProfileRouting.verifiedExperience(record.job, verified.experience)) throw fail("The US result lacks verified experience requirements. Supply experience={minimumYears:<required minimum number or null>,scope:<senior or ordinary>,evidence:<exact 24–2000 character captured-description quote>}. Use the lower required bound, not preferred years or a degree alternative. For null quote duties or role-specific engineering qualifications supporting scope; contract duration is not required experience.");
+-          if (!CapturePolicy.verifiedJob(record.job, verified)) throw fail("The result lacks qualifying remote-work or application evidence.");
++          if (!CapturePolicy.verifiedJob(record.job, verified)) throw fail("The result lacks qualifying remote-work or application evidence. For an unknown workplace label, affirmative Remote work-mode wording in the title can qualify without a description repeat: supply fullyRemote=true and the exact full captured title as remoteEvidence, with no required office conflict. Hybrid/On-site labels still require explicit fully remote description evidence. Easy Apply still requires a qualifying application route.");
+           if (verified.application) {
+             // A valid email can still qualify if a link fails independent checks.
+             try {
+@@ -734,7 +737,7 @@ export function registerJobCaptureTool(server, service, z) {
+     source: z.enum(["description", "public"]), sourceUrl: z.string().max(4096).optional(), sourceQuote: z.string().max(2000), posterName: z.string().max(300).optional() }).strict();
+   server.registerTool("complete_job_capture", {
+     title: "Return verified job research to the tracker",
+-    description: "Return findings ONLY for an explicitly requested Job tracker research session using its opaque captureRef. FIRST classify the title and full description: only mid-level through Senior engineering individual contributors qualify. Skip Associate/entry-level, Junior, graduate/new-grad, Intern, Trainee, Apprentice or equivalent early-career roles; Lead positions such as Technical Lead or Team Lead even if hands-on or called mid-level/Senior; and Staff/Principal or equivalent higher-level scope before remote checks, experience analysis and contact research. Generic/numbered titles require semantic assessment of THIS position's duties and independence. Recurring responsibility for directing a team's engineering work and team delivery can establish a Lead position without that title or people management. Mentoring, leading an individual project/incident, reporting to a Lead, leading technology or the word lead alone does not establish a Lead role. Do not infer entry-level solely from no minimum years, zero years, an associate degree, employer names, training documentation or Junior/Associate colleagues. For excluded roles return decision=skip with a concise actual role-level reason. Every save requires role.eligible=true, an eligible engineering category and an exact 24–2000 character engineering-work quote in role.evidence. Engineering work described under Required or Qualifications counts even without a separate Responsibilities section. Role-specific engineering qualifications in developer, engineer and hands-on application-architecture roles also count without duty verbs. Code-base/full-stack maintenance or diagnosis qualifies as software-development even for a cloud title. Hands-on low-code application/automation platforms count; Architect alone is not Lead or Staff+. Generic tool/skill keywords alone never approve jobs. Role context plus substantive engineering qualifications is more than a keyword list. Do not compare listed skills with candidate profiles or reject for a candidate skill mismatch; profile selection follows the fixed experience/scope policy. Skip unclear/nonsoftware roles before remote checks or contact research. The tracker saves a job only after role, remote and application-route checks pass. This tool does not alter existing Sheet rows, validate candidates, apply to jobs, or contact anyone. Match result.company/title exactly to the captured job. For nonremote labels quote explicit fully remote description text. For Easy Apply supply an observed active free external application page or a published application/job-poster work email with source evidence. A job-specific page accepting email applications belongs in application with route=email AND emails: include the same published address in evidence and a distinctive descriptionEvidence quote of at least 100 characters matching the captured vacancy. application.title is the displayed page title; differing titles qualify only for this same-vacancy email route. Generic email-source pages and poster biographies are not application URLs. Reject LinkedIn and Jobright destinations, paid applications, guessed emails, unrelated roles and expired postings. If verification fails return decision=skip. Only this tool is authorized in research sessions; do not invoke resume, cover, validate or submit_application_answers." + "\n\n" + ENGINEERING_QUALIFICATIONS,
++    description: "Return findings ONLY for an explicitly requested Job tracker research session using its opaque captureRef. FIRST classify the title and full description: only mid-level through Senior engineering individual contributors qualify. Skip Associate/entry-level, Junior, graduate/new-grad, Intern, Trainee, Apprentice or equivalent early-career roles; Lead positions such as Technical Lead or Team Lead even if hands-on or called mid-level/Senior; and Staff/Principal or equivalent higher-level scope before remote checks, experience analysis and contact research. Generic/numbered titles require semantic assessment of THIS position's duties and independence. Recurring responsibility for directing a team's engineering work and team delivery can establish a Lead position without that title or people management. Mentoring, leading an individual project/incident, reporting to a Lead, leading technology or the word lead alone does not establish a Lead role. Do not infer entry-level solely from no minimum years, zero years, an associate degree, employer names, training documentation or Junior/Associate colleagues. For excluded roles return decision=skip with a concise actual role-level reason. Every save requires role.eligible=true, an eligible engineering category and an exact 24–2000 character engineering-work quote in role.evidence. Engineering work described under Required or Qualifications counts even without a separate Responsibilities section. Role-specific engineering qualifications in developer, engineer and hands-on application-architecture roles also count without duty verbs. Code-base/full-stack maintenance or diagnosis qualifies as software-development even for a cloud title. Hands-on low-code application/automation platforms count; Architect alone is not Lead or Staff+. Generic tool/skill keywords alone never approve jobs. Role context plus substantive engineering qualifications is more than a keyword list. Do not compare listed skills with candidate profiles or reject for a candidate skill mismatch; profile selection follows the fixed experience/scope policy. Skip unclear/nonsoftware roles before remote checks or contact research. The tracker saves a job only after role, remote and application-route checks pass. This tool does not alter existing Sheet rows, validate candidates, apply to jobs, or contact anyone. Match result.company/title exactly to the captured job. For unknown/missing/empty workplace labels, an affirmative Remote work-mode title without a required office conflict can qualify: use fullyRemote=true and the exact full captured title as remoteEvidence. Hybrid/On-site labels still require fully remote description evidence. For Easy Apply supply an observed active free external application page or a published application/job-poster work email with source evidence. A job-specific page accepting email applications belongs in application with route=email AND emails: include the same published address in evidence and a distinctive descriptionEvidence quote of at least 100 characters matching the captured vacancy. application.title is the displayed page title; differing titles qualify only for this same-vacancy email route. Generic email-source pages and poster biographies are not application URLs. Reject LinkedIn and Jobright destinations, paid applications, guessed emails, unrelated roles and expired postings. If verification fails return decision=skip. Only this tool is authorized in research sessions; do not invoke resume, cover, validate or submit_application_answers." + "\n\n" + ENGINEERING_QUALIFICATIONS + "\n\n" + REMOTE_WORK_EVIDENCE,
+     inputSchema: { captureRef: z.string().regex(/^[a-f0-9]{64}$/u), result: z.object({ decision: z.enum(["save", "skip"]),
+       company: z.string().min(1).max(1000), title: z.string().min(1).max(1000), role: role.optional(), fullyRemote: z.boolean().optional(), remoteEvidence: z.string().max(2000).optional(),
+       reason: z.string().max(2000).optional(), application: application.optional(), emails: z.array(email).max(5).optional(), experience: experience.optional() }).strict() },
+diff --git a/lib/capture-policy.cjs b/lib/capture-policy.cjs
+index bda5d12..318b3c2 100644
+--- a/lib/capture-policy.cjs
++++ b/lib/capture-policy.cjs
+@@ -147,7 +147,7 @@
+     } catch { return ""; }
+   }
+   function needsRemoteCheck(job) {
+-    // Missing or unfamiliar labels must never bypass the remote-work gate.
++    // Missing or unfamiliar labels still require a verified evidence quote.
+     return key(job?.workplaceType) !== "remote";
+   }
+   const FULLY_REMOTE = /\b(?:fully|completely|entirely|exclusively|permanently)\s*[-–—]?\s*remote\b|\b100\s*%\s*[-–—]?\s*remote\b|\bremote[- ]only\b|\b(?:work|working)\s+from\s+anywhere\b|\bfull[- ]time\s+remote\b|\bremote\s+(?:on\s+)?a\s+full[- ]time\s+basis\b/iu;
+@@ -179,9 +179,59 @@
+       return true;
+     });
+   }
++  function titleOffersRemoteWork(title) {
++    const value = key(title).replace(/[–—]/gu, "-");
++    // Mixed or conflicting title modes cannot establish an entirely remote
++    // arrangement on their own, even if one alternative says Remote.
++    if (/\b(?:hybrid|on[- ]?site|in[- ]office|office[- ]based|in[- ]person)\b/iu.test(value)) return false;
++    const cues = /\b(?:(?:fully|completely|entirely|exclusively|permanently)\s*[-–—]?\s*remote|100\s*%\s*[-–—]?\s*remote|remote|(?:work|working)[- ]+from[- ]+(?:home|anywhere)|wfh|telecommut(?:e|ing)|telework(?:ing)?)\b/giu;
++    let offered = false;
++    for (const match of value.matchAll(cues)) {
++      const before = value.slice(0, match.index);
++      const after = value.slice(match.index + match[0].length);
++      // Remote Desktop/Sensing describe the subject of the work. A separate
++      // work-mode cue later in the same title can still establish remote work.
++      if (/^[- ]*(?:desktop|sensing|sensors?|access|control|monitoring|management|devices?|operations?|support|assistance|equipment|first|friendly|capable|enabled)\b/iu.test(after)) continue;
++      if (/\b(?:no|not|never|non|cannot|can't|isn't|aren't|won't|may|might|could|potential(?:ly)?|possible|possibly|future|eventual(?:ly)?)\b.{0,50}$/iu.test(before)) return false;
++      if (/^.{0,30}\b(?:unavailable|not\s+(?:available|possible|offered|supported|permitted|allowed|guaranteed)|may|might|could|potential(?:ly)?|possible|possibly|only\s+(?:after|if)|if\s+(?:(?:client|manager|employer)\s+)?approved|subject\s+to\s+(?:(?:client|manager|employer)\s+)?approval|after\s+probation|in\s+(?:the\s+)?future)\b/iu.test(after)) return false;
++      offered = true;
++    }
++    return offered;
++  }
++  function titleRemoteConflictsWithDescription(description) {
++    const value = key(description).replace(/[–—]/gu, "-");
++    const workModeText = value.replace(/\bremote[- ]+(?:desktop|sensing|sensors?|access|control|monitoring|management|devices?|operations?|support|assistance|equipment)\b/giu, "[remote technology]");
++    // These phrases deny a remote arrangement, rather than merely mentioning
++    // remote technology or saying that office attendance is not required.
++    if (/\b(?:not|never|no|non)[- ]*(?:(?:a|an|the)\s+)?(?:(?:fully|completely|entirely)\s+|100\s*%\s*)?remote\b|\bremote\s+(?:work|working|arrangements?|options?)\s+(?:(?:is|are)\s+)?(?:unavailable|unsupported|not\s+(?:available|offered|permitted|allowed|possible))\b/iu.test(workModeText)) return true;
++    // Explicit modes for this position override a contradictory title suffix.
++    // References to hybrid cloud systems or other employees' workplaces do not.
++    if (/\b(?:this|the|our)\s+(?:role|position|job)\s+(?:is|will\s+be)\s+(?:(?:a|an|primarily|strictly|entirely)\s+)*(?:hybrid|on[- ]?site|in[- ]office|office[- ]based|in[- ]person)\b|\b(?:this|it)\s+(?:is|will\s+be)\s+(?:(?:a|an|primarily|strictly|entirely)\s+)*(?:hybrid|on[- ]?site|in[- ]office|office[- ]based|in[- ]person)\s+(?:role|position|job)\b|\b(?:workplace|work[- ]mode|work[- ]arrangement|location)\s*:\s*(?:hybrid|on[- ]?site|in[- ]office|office[- ]based|in[- ]person)\b/iu.test(value)) return true;
++    return false;
++  }
++  function unknownTitleRemoteOffer(job) {
++    const workplace = key(job?.workplaceType);
++    if (workplace && workplace !== "unknown") return false;
++    const description = job?.description ?? job?.jobDescription;
++    if (requiredOfficeAttendance(description) || titleRemoteConflictsWithDescription(description)) return false;
++    return titleOffersRemoteWork(job?.title ?? job?.jobTitle);
++  }
++  function remoteEvidenceSource(job, evidence) {
++    const quote = text(evidence);
++    if (quote.length < 8) return "";
++    const description = job?.description ?? job?.jobDescription;
++    if (hasFullyRemoteOffer(description) && hasFullyRemoteOffer(quote) && key(description).includes(key(quote))) return "description";
++    // The full captured title preserves the role/work-mode context. A generic
++    // Remote substring is insufficient callback evidence for this fallback.
++    if (unknownTitleRemoteOffer(job) && key(quote) === key(job?.title ?? job?.jobTitle)) return "title";
++    return "";
++  }
++  function verifiedRemote(job, result) {
++    return !needsRemoteCheck(job) || (result?.fullyRemote === true && !!remoteEvidenceSource(job, result.remoteEvidence));
++  }
+   function remoteSkipReason(job) {
+-    return needsRemoteCheck(job) && !hasFullyRemoteOffer(job?.description ?? job?.jobDescription)
+-      ? "The job description does not explicitly offer fully remote work without required office attendance. Nothing was added."
++    return needsRemoteCheck(job) && !hasFullyRemoteOffer(job?.description ?? job?.jobDescription) && !unknownTitleRemoteOffer(job)
++      ? "Fully remote work without required office attendance was not established by the description or an eligible unknown-label job title. Nothing was added."
+       : "";
+   }
+   function needsResearch(job) { return !roleSkipReason(job); }
+@@ -195,10 +245,7 @@
+     if (key(result.company) !== key(job.company) || key(result.title) !== key(job.title ?? job.jobTitle)) return null;
+     if (!verifiedRole(job, result)) return null;
+     if (job.applicationsClosed === true) return null;
+-    if (remoteSkipReason(job)) return null;
+-    if (needsRemoteCheck(job) && (result.fullyRemote !== true ||
+-      text(result.remoteEvidence).length < 8 || !hasFullyRemoteOffer(result.remoteEvidence) ||
+-      !key(job.description ?? job.jobDescription).includes(key(result.remoteEvidence)))) return null;
++    if (!verifiedRemote(job, result)) return null;
+     const output = { ...job };
+     const findings = [];
+     const emails = [];
+@@ -246,13 +293,14 @@
+       findings.push(`${item.kind === "poster" ? "Job poster" : "Application"} email: ${item.email}${source ? ` (${source})` : ""}`);
+     }
+     if (job.isEasyApply === true && !externalUrl && !emails.length) return null;
+-    if (needsRemoteCheck(job)) findings.unshift(`Fully remote confirmed: ${text(result.remoteEvidence)}`);
++    if (needsRemoteCheck(job)) findings.unshift(`${remoteEvidenceSource(job, result.remoteEvidence) === "title"
++      ? "Fully remote confirmed from job title" : "Fully remote confirmed"}: ${text(result.remoteEvidence)}`);
+     output.info = [text(job.info), ...findings].filter(Boolean).join(" | ").slice(0, 49000);
+     // An email-only Easy Apply result keeps the current job URL for reference.
+     if (!output.applyUrl && job.isEasyApply === true) output.applyUrl = job.sourceUrl || "";
+     return output;
+   }
+-  const api = Object.freeze({ text, key, ROLE_CATEGORIES, roleSkipReason, verifiedRole, linkedInUrl, portalUrl, sourceSite, supportedJobPage, jobIdFromUrl, validJobId, sourceSearchKey, publicUrl, needsRemoteCheck, hasFullyRemoteOffer, remoteSkipReason, needsResearch, validEmail, verifiedJob });
++  const api = Object.freeze({ text, key, ROLE_CATEGORIES, roleSkipReason, verifiedRole, linkedInUrl, portalUrl, sourceSite, supportedJobPage, jobIdFromUrl, validJobId, sourceSearchKey, publicUrl, needsRemoteCheck, hasFullyRemoteOffer, titleOffersRemoteWork, remoteEvidenceSource, verifiedRemote, remoteSkipReason, needsResearch, validEmail, verifiedJob });
+   if (typeof module !== "undefined" && module.exports) module.exports = api;
+   else root.JobCapturePolicy = api;
+ })(typeof globalThis === "undefined" ? this : globalThis);

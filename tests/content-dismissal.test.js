@@ -198,9 +198,23 @@ test("an intended manual selection reports an expired details check once without
   assert.equal(reports[0].job.jobId, "123"); assert.equal(reports[0].job.company, "Mews");
   assert.equal(reports[0].job.sourceUrl, "https://www.linkedin.com/jobs/view/123/");
   assert.equal(reports[0].job.detailAvailability, "unavailable"); assert.equal(reports[0].job.description, undefined);
+  assert.match(reports[0].job.verificationReason, /detail ID, company or title does not match.*timed out after 90 seconds/u);
+  assert.doesNotMatch(reports[0].job.verificationReason, /description did not finish loading/u);
   await app.advance(15_000);
   assert.equal(app.messages.filter((message) => message.type === "KAI_TRACKER_NOT_SAVED").length, 1);
   assert.equal(app.messages.filter((message) => message.type === "KAI_TRACKER_CAPTURE").length, 0);
+});
+
+test("a manual empty-description timeout names the loading failure and its bounded wait", async () => {
+  const target = card("Mews", "123");
+  let details = { jobId: "999", jobIdSource: "details", company: target.company, title: target.title, description: "Previous job" };
+  const app = harness([target], { scrape: () => details, onSelect() { details = { ...details, jobId: "123", description: "" }; } });
+  app.states.delete("Mews"); app.click(target, { isTrusted: true });
+  await app.advance(95000);
+  const reports = app.messages.filter(message => message.type === "KAI_TRACKER_NOT_SAVED");
+  assert.equal(reports.length, 1);
+  assert.equal(reports[0].job.verificationReason, "The selected LinkedIn job description did not finish loading within 90 seconds.");
+  assert.equal(app.messages.some(message => message.type === "KAI_TRACKER_CAPTURE"), false);
 });
 
 test("a slow manual description can load while hidden and Escape cancels another pending capture", async () => {

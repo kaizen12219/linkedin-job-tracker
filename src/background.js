@@ -6,22 +6,27 @@ const bannedCompanies = KaiFlowBannedCompanies.create();
 const researchClient = JobResearchClient.create({ sheetClient, bannedCompanies,
   onNotSaved: async (record, details) => logNotSaved(record.job, { ...details, requestId: record.requestId,
     sheetUrl: record.sheetUrl, model: record.model, reasoningEffort: record.reasoningEffort, profile: record.profile }),
-  onProfileSelected: async (record, selection) => {
-    try { await chrome.runtime.sendMessage({ type: "KAI_TRACKER_PROFILE_SELECTED", jobId: record.job.jobId, sourceUrl: record.job.sourceUrl,
-      company: record.job.company, title: record.job.title, description: record.job.description, ...selection }); }
-    catch { /* The popup may be closed; the persisted selection is unchanged. */ }
+  onProfileSelected: (record, selection) => {
+    runOptionalUIEffect(() => chrome.runtime.sendMessage({ type: "KAI_TRACKER_PROFILE_SELECTED", jobId: record.job.jobId, sourceUrl: record.job.sourceUrl,
+      company: record.job.company, title: record.job.title, description: record.job.description, ...selection }));
   },
   onSaved: async (company) => {
     try { await rememberTrackedCompany(company); } catch { /* Confirmed Sheet writes remain successful. */ }
-    await refreshLinkedInStyles();
-    void refreshSnapshotAndStyles({ force: true });
+    runOptionalUIEffect(refreshLinkedInStyles);
+    runOptionalUIEffect(() => refreshSnapshotAndStyles({ force: true }));
   },
   onOutcome: async (record, message, result) => {
-    if (result) try { await failureReports.resolve(record.requestId); } catch { /* A confirmed save remains successful. */ }
-    return notify(record.tabId, message,
-      result ? "success" : record.state === "failed" || record.state === "save-unconfirmed" ? "error" : "info", record.job);
+    if (result) try { await failureReports.resolve(record.requestId, { deferDelivery: true }); } catch { /* A confirmed save remains successful. */ }
+    runOptionalUIEffect(() => notify(record.tabId, message,
+      result ? "success" : record.state === "failed" || record.state === "save-unconfirmed" ? "error" : "info", record.job));
   }
 });
+
+function runOptionalUIEffect(effect) {
+  // A suspended tab or closed popup must not hold the durable research queue.
+  try { void Promise.resolve(effect()).catch(() => {}); } catch { /* UI delivery is best-effort. */ }
+}
+
 chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name === JobResearchClient.ALARM) void researchClient.poll().catch(() => {});
   if (alarm.name === JobFailureReports.ALARM) void failureReports.flush().catch(() => {});
@@ -43,11 +48,15 @@ let companySnapshotGeneration = 0;
 let companySnapshotNeedsRefresh = false;
 const COLLECTION_STORAGE_KEY = "jobTrackerCollectionsV2";
 const LEGACY_COLLECTION_STORAGE_KEY = "jobTrackerCollectionV1";
+const COLLECTION_OUTCOMES_STORAGE_KEY = "jobTrackerCollectionOutcomesV1";
+const MAX_COLLECTION_OUTCOMES = 10;
 const MAX_COLLECTIONS = 2;
 const DESCRIPTION_TIMEOUT_MS = 20_000;
 const DESCRIPTION_MAX_BYTES = 750_000;
 let collectionQueue = Promise.resolve();
+let researchSignInOpening = null;
 const collectionWaits = new Map();
+const collectionTerminalOwners = new Map();
 const COLLECTION_MESSAGES = new Set(["KAI_TRACKER_RUN_STATE", "KAI_TRACKER_RUN_CHECKPOINT", "KAI_TRACKER_RUN_END", "KAI_TRACKER_RUN_WAIT"]);
 const POPUP_MESSAGES = new Set([
   "KAI_TRACKER_OPTIONS",
@@ -60,6 +69,8 @@ const POPUP_MESSAGES = new Set([
   "KAI_TRACKER_RESEARCH_MODEL_SET",
   "KAI_TRACKER_RESEARCH_EFFORT_SET",
   "KAI_TRACKER_RESEARCH_START",
+  "KAI_TRACKER_RESEARCH_AUTH",
+  "KAI_TRACKER_RESEARCH_SIGN_IN",
   "KAI_TRACKER_BANNED_GET",
   "KAI_TRACKER_BANNED_SET"
 ]);
@@ -306,8 +317,13 @@ async function handleTrackerMessage(message, sender = {}) {
     if (message.runId) await withCollectionState(state => {
       if (!collectionMatches(state, sender, message.runId)) throw Object.assign(new Error("Job collection stopped."), { code: "TRACKER_RUN_STOPPED" });
     }, sender.tab?.id);
+    // The report writer redacts diagnostic secrets. Promote the bounded,
+    // concrete readiness cause so users do not have to inspect a hidden field.
+    const cause = ["DETAILS_NOT_CONFIRMED", "CARD_UNAVAILABLE"].includes(message.reasonCode) && typeof message.job.verificationReason === "string"
+      ? message.job.verificationReason.trim().slice(0, 2000) : "";
+    const reason = cause || reasons[message.reasonCode];
     return logNotSaved(message.job, { stage: "capture", status: ["BANNED_COMPANY", "DUPLICATE_COMPANY", "ALREADY_CAPTURED"].includes(message.reasonCode) ? "skipped" : "failed",
-      reason: reasons[message.reasonCode], error: { code: message.reasonCode, message: reasons[message.reasonCode] } });
+      reason, error: { code: message.reasonCode, message: reason } });
   }
   if (message.type === "KAI_TRACKER_RUN_WAIT") return waitForCollectionRun(message, sender);
   if (COLLECTION_MESSAGES.has(message.type)) return handleCollectionMessage(message, sender);
@@ -331,11 +347,23 @@ async function handleTrackerMessage(message, sender = {}) {
     await refreshLinkedInStyles();
     return result;
   }
-  if (message.type === "KAI_TRACKER_STATUS") return sheetClient.getStatus();
+  if (message.type === "KAI_TRACKER_STATUS") return { ...await sheetClient.getStatus(), collectionOutcomes: await collectionOutcomes() };
   if (message.type === "KAI_TRACKER_RESEARCH_MODELS") return researchClient.getModels();
   if (message.type === "KAI_TRACKER_RESEARCH_MODEL_SET") return researchClient.setModel(message.model);
   if (message.type === "KAI_TRACKER_RESEARCH_EFFORT_SET") return researchClient.setReasoningEffort(message.reasoningEffort);
   if (message.type === "KAI_TRACKER_RESEARCH_START") return researchClient.startWorker();
+  if (message.type === "KAI_TRACKER_RESEARCH_AUTH") return researchClient.getAuth();
+  if (message.type === "KAI_TRACKER_RESEARCH_SIGN_IN") {
+    if (!researchSignInOpening) researchSignInOpening = (async () => {
+      const result = await researchClient.startSignIn();
+      if (result.state === "pending") {
+        try { await chrome.tabs.create({ url: result.authUrl }); }
+        catch { throw Object.assign(new Error("The sign-in page could not open. Click Sign in with ChatGPT again."), { code: "RESEARCH_AUTH_TAB_FAILED" }); }
+      }
+      return { state: result.state, ...(result.expiresAt ? { expiresAt: result.expiresAt } : {}) };
+    })().finally(() => { researchSignInOpening = null; });
+    return researchSignInOpening;
+  }
   if (message.type === "KAI_TRACKER_OPTIONS") return sheetClient.getOptions({ refresh: message.refresh === true });
   if (message.type === "KAI_TRACKER_DUPLICATE") return sheetClient.lookupDuplicate(message.company);
   if (message.type === "KAI_TRACKER_BANNED_GET") return { companies: await bannedCompanies.list() };
@@ -425,6 +453,55 @@ function collectionMatches(state, sender, id = state?.id) {
   return !!state && state.id === id && state.tabId === sender.tab?.id &&
     LinkedInJobCollector.searchKey(sender.url) === state.searchKey;
 }
+function collectionCount(value) {
+  return Number.isSafeInteger(value) && value >= 0 && value <= 10_000 ? value : 0;
+}
+function collectionReason(value) {
+  return (typeof value === "string" && value.trim() ? value.trim() : "Collection ended without a recorded reason.")
+    .replace(/https?:\/\/\S+/giu, "[url omitted]")
+    .replace(/\b(?:captureRef|client(?:Nonce)?|access_token|refresh_token|api[_-]?key)\s*[:=]\s*["']?[^\s,"'}&]+/giu, "[redacted]")
+    .replace(/\bBearer\s+[a-z0-9._~-]+/giu, "[redacted]")
+    .replace(/\bsk-(?:proj-|svcacct-)?[a-z0-9_-]{12,}\b/giu, "[redacted]")
+    .replace(/\b[a-f0-9]{64}\b/giu, "[redacted]").slice(0, 500);
+}
+function publicCollectionOutcome(value) {
+  if (!value || !["linkedin", "jobright"].includes(value.sourceSite) || !/^[a-z0-9_-]{1,128}$/iu.test(value.runId || "") ||
+    typeof value.endedAt !== "string" || !Number.isFinite(Date.parse(value.endedAt))) return null;
+  return { sourceSite: value.sourceSite, runId: value.runId, endedAt: value.endedAt,
+    outcome: ["finished", "stopped", "failed", "unknown"].includes(value.outcome) ? value.outcome : "unknown",
+    reason: collectionReason(value.reason), counts: Object.fromEntries(["saved", "researching", "skipped"].map(field => [field, collectionCount(value.counts?.[field])])),
+    visitedCount: collectionCount(value.visitedCount), ...(typeof value.hidden === "boolean" ? { hidden: value.hidden } : {}) };
+}
+async function collectionOutcomes() {
+  try {
+    const saved = (await chrome.storage.local.get(COLLECTION_OUTCOMES_STORAGE_KEY))[COLLECTION_OUTCOMES_STORAGE_KEY];
+    return Array.isArray(saved) ? saved.map(publicCollectionOutcome).filter(Boolean).slice(-MAX_COLLECTION_OUTCOMES) : [];
+  } catch { return []; }
+}
+async function recordCollectionOutcome(state, details = {}, existingOnly = false) {
+  const recent = await collectionOutcomes();
+  const previous = recent.find(value => value.runId === state.id);
+  if (existingOnly && !previous) return null;
+  if (previous && !(typeof details.reason === "string" && details.reason.trim())) return previous;
+  const reason = collectionReason(details.reason);
+  const outcome = ["finished", "stopped", "failed"].includes(details.outcome) ? details.outcome :
+    /^Finished\b/u.test(reason) ? "finished" : /^(?:Stopped\b|Job collection stopped\.)/u.test(reason) ? "stopped" :
+      typeof details.reason === "string" && details.reason.trim() ? "failed" : "unknown";
+  const record = publicCollectionOutcome({ sourceSite: JobCapturePolicy.sourceSite(state.searchKey), runId: state.id,
+    endedAt: previous?.endedAt || new Date().toISOString(), outcome, reason,
+    counts: Object.fromEntries(["saved", "researching", "skipped"].map(field => [field,
+      Math.max(collectionCount(state.counts?.[field]), collectionCount(details.counts?.[field]), collectionCount(previous?.counts?.[field]))])),
+    visitedCount: Math.max(collectionCount(state.visited?.length ?? state.visitedCount), collectionCount(details.visitedCount), collectionCount(previous?.visitedCount)),
+    ...(typeof details.hidden === "boolean" ? { hidden: details.hidden } : typeof previous?.hidden === "boolean" ? { hidden: previous.hidden } : {}) });
+  if (!record) return null;
+  await chrome.storage.local.set({ [COLLECTION_OUTCOMES_STORAGE_KEY]: previous ? recent.map(value => value.runId === state.id ? record : value)
+    : [...recent, record].slice(-MAX_COLLECTION_OUTCOMES) });
+  collectionTerminalOwners.delete(state.id);
+  collectionTerminalOwners.set(state.id, { id: state.id, tabId: state.tabId, searchKey: state.searchKey,
+    counts: record.counts, visitedCount: record.visitedCount, recordedAt: Date.now() });
+  while (collectionTerminalOwners.size > MAX_COLLECTION_OUTCOMES) collectionTerminalOwners.delete(collectionTerminalOwners.keys().next().value);
+  return record;
+}
 function publicCollection(state) {
   if (!state) return null;
   const { id, searchKey, visited, pages, counts, filterKey } = state;
@@ -464,8 +541,16 @@ async function handleCollectionMessage(message, sender) {
       if (state && !collectionMatches(state, sender)) { await save(null); return { state: null }; }
       return { state: collectionMatches(state, sender) ? publicCollection(state) : null };
     }
-    if (message.type === "KAI_TRACKER_RUN_END" && state?.id === message.runId && state.tabId === sender.tab?.id) {
-      await save(null); return { stopped: true };
+    if (message.type === "KAI_TRACKER_RUN_END") {
+      const owner = state || collectionTerminalOwners.get(message.runId);
+      const matches = owner?.id === message.runId && owner.tabId === sender.tab?.id &&
+        (sender.frameId === undefined || sender.frameId === 0) && JobCapturePolicy.sourceSite(sender.url) === JobCapturePolicy.sourceSite(owner.searchKey) &&
+        (state || Date.now() - owner.recordedAt < 300_000);
+      if (matches) {
+        try { await recordCollectionOutcome(owner, message, !state); } catch { /* Diagnostics must not prevent stopping a run. */ }
+        if (state) await save(null);
+      }
+      return { stopped: true };
     }
     if (!collectionMatches(state, sender, message.runId)) return { stopped: true };
     const visited = message.state?.visited;
@@ -486,6 +571,8 @@ async function handleCollectionMessage(message, sender) {
 async function stopActiveCollection(tabId) {
   const previous = await withCollections(async (states, save) => {
     const stopped = states.filter(state => tabId === undefined || state.tabId === tabId);
+    for (const state of stopped) try { await recordCollectionOutcome(state, { outcome: "stopped", reason: "Stopped — collection was stopped." }); }
+      catch { /* A failed diagnostic write must not keep collection running. */ }
     await save(states.filter(state => !stopped.includes(state)));
     return stopped;
   });
@@ -516,7 +603,7 @@ async function logNotSaved(job, details) {
   try {
     const settings = await chrome.storage.local.get(["jobTrackerResearchModelV1", "jobTrackerResearchEffortV1"]);
     return await failureReports.record(job, { model: settings.jobTrackerResearchModelV1 || "",
-      reasoningEffort: settings.jobTrackerResearchEffortV1 || "", ...details });
+      reasoningEffort: settings.jobTrackerResearchEffortV1 || "", ...details }, { deferDelivery: true });
   } catch { return { queued: true }; /* Reporting cannot prevent collection or a confirmed save. */ }
 }
 

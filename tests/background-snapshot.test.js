@@ -17,8 +17,17 @@ const successfulResearch = async (_url, options) => ({ ok: true, json: async () 
     title: engineeringJob.title, role: { eligible: true, category: "software-development", evidence: duties } } } });
 
 const clone = (value) => value === undefined ? undefined : structuredClone(value);
+const profileFacts = [
+  { profileId: "kevin", label: "Kevin Lee", revision: "a".repeat(64), facts: [{ id: "work:0", type: "employment", company: "Software Company", title: "Software Engineer", dateRange: "January 2010 - Present" }] },
+  { profileId: "jagjeet", label: "Jagjeet Wani", revision: "b".repeat(64), facts: [{ id: "work:0", type: "employment", company: "Software Company", title: "Software Engineer", dateRange: "January 2022 - Present" }] },
+  { profileId: "miles-m-lacy", label: "Miles Lacy", revision: "c".repeat(64), facts: [{ id: "work:0", type: "employment", company: "Data Company", title: "Senior Data Engineer", dateRange: "January 2008 - Present" }] }
+];
+function profileChoice(profileId) {
+  return { profileId, profileRevision: profileFacts.find(candidate => candidate.profileId === profileId).revision,
+    reason: "Closest documented work history for the captured engineering job.", evidenceFactIds: ["work:0"] };
+}
 
-function harness({ stored = {}, sessionStored = {}, snapshots = [{ companies: ["Acme"], revision: "r1" }], banned = ["Blocked Co"], researchFetch = null, descriptionFetch = null, saveError = null, autoDiscardable = true, profiles = [],
+function harness({ stored = {}, sessionStored = {}, snapshots = [{ companies: ["Acme"], revision: "r1" }], banned = ["Blocked Co"], researchFetch = null, descriptionFetch = null, saveError = null, failureReportSave = null, autoDiscardable = true, profiles = [],
   tabUrl = "https://www.linkedin.com/jobs/search-results/", searchContext = null, tabStates = {}, searchContexts = {}, injectionResults = {}, injectionError = null } = {}) {
   const calls = [];
   const timers = new Map();
@@ -37,6 +46,7 @@ function harness({ stored = {}, sessionStored = {}, snapshots = [{ companies: ["
     async configure() { calls.push({ action: "configure" }); return { configured: true }; },
     async clearConfiguration() { calls.push({ action: "clear" }); return { configured: false }; },
     async getOptions() { return { profiles }; },
+    async getProfileCandidates() { return clone({ candidates: profileFacts.filter(candidate => profiles.includes(candidate.profileId)), unavailable: [] }); },
     async lookupDuplicate() { calls.push({ action: "duplicate" }); return { duplicate: null }; },
     async getCompanies(options) {
       calls.push({ action: "companies", options: clone(options) });
@@ -44,11 +54,14 @@ function harness({ stored = {}, sessionStored = {}, snapshots = [{ companies: ["
       return typeof response === "function" ? response(options) : clone(response);
     },
     async saveJob(job, options) {
-      calls.push({ action: "save", company: job.company, options: clone(options) });
+      calls.push({ action: "save", company: job.company, job: clone(job), options: clone(options) });
       if (saveError) throw saveError;
       return { status: "inserted", job: { company: job.company, rowNumber: 10 } };
     },
-    async saveFailureReport(report, options) { calls.push({ action: "failure-report", report: clone(report), options: clone(options) }); return { written: true }; }
+    async saveFailureReport(report, options) {
+      calls.push({ action: "failure-report", report: clone(report), options: clone(options) });
+      return failureReportSave ? failureReportSave(report, options) : { written: true };
+    }
   };
   const chrome = {
     alarms: { onAlarm: { addListener() {} }, async create() {}, async clear() {} },
@@ -70,6 +83,7 @@ function harness({ stored = {}, sessionStored = {}, snapshots = [{ companies: ["
       async setTitle() {}
     },
     tabs: {
+      async create(properties) { calls.push({ action: "tab-create", properties: clone(properties) }); return { id: 50 }; },
       async get(id) {
         if (Object.hasOwn(tabStates, id) && !tabStates[id]) throw new Error("Tab no longer exists");
         return { id, url: tabUrl, autoDiscardable, ...clone(tabStates[id]) };
@@ -175,11 +189,55 @@ function harness({ stored = {}, sessionStored = {}, snapshots = [{ companies: ["
 }
 
 function collections(h) { return h.sessionStored[COLLECTIONS_KEY] || []; }
+test("only a popup sign-in click opens one trusted browser tab and returns no login URL", async () => {
+  let release, enter;
+  const entered = new Promise(resolve => { enter = resolve; });
+  const gate = new Promise(resolve => { release = resolve; });
+  const authUrl = "https://auth.openai.com/oauth/authorize?state=test";
+  let requests = 0;
+  const h = harness({ researchFetch: async (url, options) => {
+    assert.match(url, /\/auth\/login$/u); assert.equal(options.method, "POST"); requests++; enter(); await gate;
+    return { ok: true, json: async () => ({ state: "pending", authUrl, loginId: "private", account: "private" }) };
+  } });
+  await settle();
+  const first = h.send({ type: "KAI_TRACKER_RESEARCH_SIGN_IN" }, "popup"); await entered;
+  const second = h.send({ type: "KAI_TRACKER_RESEARCH_SIGN_IN" }, "popup"); release();
+  const replies = await Promise.all([first, second]);
+  for (const reply of replies) assert.deepEqual(clone(reply.result), { state: "pending" });
+  assert.equal(requests, 1);
+  assert.deepEqual(h.calls.filter(call => call.action === "tab-create"), [{ action: "tab-create", properties: { url: authUrl } }]);
+  assert.equal(h.calls.some(call => call.action === "save" || call.action === "tab-message" && /RUN|COLLECT/u.test(call.message.type)), false);
+});
+
+test("sign-in never opens an untrusted page and a blocked browser tab can be reopened explicitly", async () => {
+  let trusted = false, rejectTab = true;
+  const h = harness({ researchFetch: async () => ({ ok: true, json: async () => ({ state: "pending", authUrl: trusted
+    ? "https://chatgpt.com/auth/login" : "https://example.test/steal" }) }) });
+  await settle();
+  const invalid = await h.send({ type: "KAI_TRACKER_RESEARCH_SIGN_IN" }, "popup");
+  assert.equal(invalid.ok, false); assert.equal(invalid.error.code, "RESEARCH_AUTH_URL_INVALID");
+  assert.equal(h.calls.some(call => call.action === "tab-create"), false);
+  trusted = true;
+  h.chrome.tabs.create = async properties => { if (rejectTab) throw new Error("private-browser-error"); h.calls.push({ action: "tab-create", properties }); };
+  const blocked = await h.send({ type: "KAI_TRACKER_RESEARCH_SIGN_IN" }, "popup");
+  assert.equal(blocked.ok, false); assert.equal(blocked.error.code, "RESEARCH_AUTH_TAB_FAILED"); assert.doesNotMatch(blocked.error.message, /private-browser-error/u);
+  rejectTab = false;
+  assert.equal((await h.send({ type: "KAI_TRACKER_RESEARCH_SIGN_IN" }, "popup")).ok, true);
+  assert.equal(h.calls.filter(call => call.action === "tab-create").length, 1);
+});
+
 function collection(h, tabId) { return collections(h).find(state => tabId === undefined || state.tabId === tabId) || null; }
 
 async function settle() {
   await new Promise((resolve) => setImmediate(resolve));
   await new Promise((resolve) => setImmediate(resolve));
+}
+
+async function deliverReports(h) {
+  // Message acknowledgement now promises a durable outbox entry. These
+  // assertions inspect eventual file delivery, which is a separate operation.
+  await vm.runInContext("failureReports.flush()", h.context);
+  await settle();
 }
 
 const jobrightId = "6ad79ccb52aa6152bb69d5cd";
@@ -263,6 +321,7 @@ test("Jobright rejects current routes that do not identify the captured job and 
     const result = await h.sendRaw({ type: "KAI_TRACKER_CAPTURE", job: jobrightJob }, "foreign", { url: jobrightUrl, tab: { id: 9 } });
     assert.equal(result.response.ok, false, currentUrl);
     assert.equal(result.response.error.code, "TRACKER_IDENTITY_MISMATCH", currentUrl);
+    await deliverReports(h);
     const report = h.calls.find(call => call.action === "failure-report")?.report;
     assert.equal(report?.error.code, "TRACKER_IDENTITY_MISMATCH", currentUrl);
     assert.equal(report.job.jobId, jobrightId);
@@ -282,6 +341,7 @@ test("Jobright refuses stale documents and malformed live-frame results before a
     const h = harness({ tabUrl: jobrightUrl, injectionResults: { 9: frames } }); await settle();
     const result = await h.sendRaw({ type: "KAI_TRACKER_CAPTURE", job: jobrightJob }, "foreign", { url: jobrightUrl, tab: { id: 9 } });
     assert.equal(result.response.error?.code, "TRACKER_IDENTITY_MISMATCH", JSON.stringify(frames));
+    await deliverReports(h);
     assert.equal(h.calls.find(call => call.action === "failure-report")?.report.error.code, "TRACKER_IDENTITY_MISMATCH");
     assert.equal(h.calls.some(call => ["duplicate", "save", "save-claim"].includes(call.action)), false);
     assert.equal(h.stored.jobTrackerResearchV1?.length || 0, 0);
@@ -380,6 +440,7 @@ test("LinkedIn stale-sender recovery rejects a live route without the exact capt
       url: previousUrl, tab: { id: 9 }, frameId: 0, documentId: "same-linkedin-document", documentLifecycle: "active"
     });
     assert.equal(result.response.error?.code, "TRACKER_IDENTITY_MISMATCH", currentUrl);
+    await deliverReports(h);
     assert.equal(h.calls.find(call => call.action === "failure-report")?.report.error.code, "TRACKER_IDENTITY_MISMATCH", currentUrl);
     assert.equal(h.calls.some(call => ["duplicate", "save", "save-claim"].includes(call.action)), false, currentUrl);
     assert.equal(h.stored.jobTrackerResearchV1?.length || 0, 0, currentUrl);
@@ -439,6 +500,7 @@ test("content captures and failure reports cannot cross LinkedIn and Jobright se
     assert.equal(report.response.ok, allowed, sourceUrl);
     if (!allowed) assert.equal((await h.sendRaw({ type: "KAI_TRACKER_CAPTURE", job }, "foreign", { url: sourceUrl })).response.ok, false);
   }
+  await deliverReports(h);
   assert.equal(h.calls.filter(c => c.action === "failure-report").length, 1);
   const mismatch = await h.sendRaw({ type: "KAI_TRACKER_CAPTURE", job: jobrightJob }, "foreign", { url: "https://jobright.ai/jobs/info/6ad79ccb52aa6152bb69d5ce" });
   assert.equal(mismatch.response.ok, false);
@@ -452,7 +514,7 @@ test("AI model and reasoning level preferences accept only trusted popup message
     return { ok: true, json: async () => catalog };
   } });
   await settle();
-  for (const type of ["KAI_TRACKER_RESEARCH_MODELS", "KAI_TRACKER_RESEARCH_MODEL_SET", "KAI_TRACKER_RESEARCH_EFFORT_SET", "KAI_TRACKER_RESEARCH_START"]) {
+  for (const type of ["KAI_TRACKER_RESEARCH_MODELS", "KAI_TRACKER_RESEARCH_MODEL_SET", "KAI_TRACKER_RESEARCH_EFFORT_SET", "KAI_TRACKER_RESEARCH_START", "KAI_TRACKER_RESEARCH_AUTH", "KAI_TRACKER_RESEARCH_SIGN_IN"]) {
     for (const sender of ["linkedin", "foreign"]) {
       const { response } = await h.sendRaw({ type, model: "session-alpha" }, sender);
       assert.equal(response.ok, false); assert.equal(response.error.code, "TRACKER_FORBIDDEN");
@@ -478,6 +540,7 @@ test("local skips produce readable reports without researching or inserting jobs
   const skipped = { ...engineeringJob, title: "Business Analyst", description: "Produce business requirements and reports." };
   const response = await h.send({ type: "KAI_TRACKER_SAVE", job: skipped }, "popup");
   assert.equal(response.result.status, "skipped");
+  await deliverReports(h);
   const report = h.calls.find(call => call.action === "failure-report").report;
   assert.equal(report.job.description, skipped.description); assert.equal(report.status, "skipped");
   assert.equal(report.stage, "local-policy"); assert.match(report.reason, /outside software engineering/);
@@ -495,14 +558,89 @@ test("pre-capture report messages enforce LinkedIn sender and active run identit
   assert.equal(denied.response.error.code, "TRACKER_RUN_STOPPED");
   assert.equal(h.calls.some(call => call.action === "failure-report"), false);
   assert.equal((await h.sendRaw({ ...message, runId }, "linkedin", { tab })).response.ok, true);
+  await deliverReports(h);
   const report = h.calls.find(call => call.action === "failure-report").report;
   assert.equal(report.job.detailAvailability, "unavailable"); assert.equal(report.error.code, "DETAILS_NOT_CONFIRMED");
   assert.equal(report.job.description, undefined); assert.equal(h.calls.some(call => call.action === "save"), false);
 });
 
-test("capture reports retain bounded redacted reveal and close causes without duplicating the generic failure message", async () => {
+test("optional report messages acknowledge durable enqueue while file delivery hangs and collection controls remain responsive", async () => {
+  const h = harness({ failureReportSave: () => new Promise(() => {}) }); await settle();
+  const tab = { id: 42, url: "https://www.linkedin.com/jobs/search-results/" };
+  await h.context.toggleJobCollection(tab); const runId = collection(h).id;
+  let acknowledgement;
+  void h.sendRaw({ type: "KAI_TRACKER_NOT_SAVED", reasonCode: "BANNED_COMPANY", runId,
+    job: { jobId: "123", company: "Blocked Co", title: "Engineer", sourceUrl: "https://www.linkedin.com/jobs/view/123/", detailAvailability: "unavailable" } },
+  "linkedin", { tab }).then(response => { acknowledgement = response; });
+  await settle();
+  const queued = h.stored.jobTrackerFailureReportsV1?.entries;
+  assert.equal(queued?.length, 1, "the report must be durably enqueued before it can be acknowledged");
+  assert.equal(queued[0].report.error.code, "BANNED_COMPANY");
+  assert.equal(queued[0].written, false);
+  void vm.runInContext("failureReports.flush()", h.context); await settle();
+  assert.equal(h.calls.filter(call => call.action === "failure-report").length, 1, "the delivery attempt genuinely remains pending");
+  const checkpoint = await h.sendRaw({ type: "KAI_TRACKER_RUN_CHECKPOINT", runId,
+    state: { visited: ["123"], pages: [], counts: { saved: 0, researching: 0, skipped: 1 } } }, "linkedin", { tab });
+  assert.equal(checkpoint.response.ok, true);
+  const status = await h.send({ type: "KAI_TRACKER_STATUS" }, "popup");
+  assert.equal(status.ok, true); assert.equal(status.result.configured, true);
+  assert.equal(collection(h).counts.skipped, 1);
+  assert.equal(acknowledgement?.response?.ok, true, "acknowledging the queued report must not await the filesystem write");
+  assert.equal(acknowledgement.response.result.queued, true);
+  assert.equal(h.calls.some(call => call.action === "save"), false);
+});
+
+test("a hung older report delivery does not prevent another optional report from being durably acknowledged", async () => {
+  const firstId = "00000000-0000-4000-8000-000000000123";
+  const h = harness({ failureReportSave: () => new Promise(() => {}), stored: {
+    jobTrackerFailureReportsV1: { version: 1, entries: [{ written: false, report: { version: 1, kind: "job-tracker-not-saved", reportId: firstId,
+      destination: "applicantally-file:00000000-0000-0000-0000-000000000001", status: "failed", stage: "capture",
+      createdAt: "2026-10-23T00:00:00.000Z", updatedAt: "2026-10-23T00:00:00.000Z", reason: "Earlier unavailable card.",
+      job: { jobId: "456", company: "Earlier employer", title: "Engineer", sourceUrl: "https://www.linkedin.com/jobs/view/456/" }, history: [] } }] }
+  } });
+  await settle();
+  assert.equal(h.calls.filter(call => call.action === "failure-report").length, 1, "startup delivery of the earlier report is pending");
+  let acknowledgement;
+  void h.sendRaw({ type: "KAI_TRACKER_NOT_SAVED", reasonCode: "DETAILS_NOT_CONFIRMED",
+    job: { jobId: "123", company: "Current employer", title: "Engineer", sourceUrl: "https://www.linkedin.com/jobs/view/123/", detailAvailability: "unavailable" } },
+  "linkedin").then(response => { acknowledgement = response; });
+  await settle();
+  const status = await h.send({ type: "KAI_TRACKER_STATUS" }, "popup");
+  assert.equal(status.ok, true);
+  assert.equal(h.stored.jobTrackerFailureReportsV1.entries.length, 2, "delivery of an earlier file must not hold the durable enqueue lock");
+  assert.equal(acknowledgement?.response?.ok, true);
+  assert.equal(acknowledgement.response.result.queued, true);
+  assert.equal(h.calls.filter(call => call.action === "failure-report").length, 1, "no duplicate delivery is started while the old attempt is pending");
+});
+
+test("a confirmed research save finishes while the saved-report file update never replies", async () => {
+  const h = harness({ researchFetch: successfulResearch,
+    failureReportSave: report => report.status === "saved" ? new Promise(() => {}) : { written: true } });
+  await settle();
+  const tab = { id: 42, url: "https://www.linkedin.com/jobs/search-results/" };
+  await h.context.toggleJobCollection(tab); const runId = collection(h).id;
+  const capture = await h.sendRaw({ type: "KAI_TRACKER_CAPTURE", runId, job: engineeringJob }, "linkedin", { tab });
+  assert.equal(capture.response.result.status, "researching");
+  const requestId = capture.response.result.requestId;
+  h.context.fixtureReportJob = clone(engineeringJob);
+  h.context.fixtureReportDetails = { requestId, status: "pending", stage: "research", reason: "Research will retry.", willRetry: true,
+    sheetUrl: "applicantally-file:00000000-0000-0000-0000-000000000001" };
+  await vm.runInContext("failureReports.record(fixtureReportJob, fixtureReportDetails)", h.context);
+  let completed = false;
+  void vm.runInContext("researchClient.poll()", h.context).then(() => { completed = true; });
+  await settle();
+  assert.equal(h.calls.filter(call => call.action === "save").length, 1, "the actual job save was confirmed once");
+  const savedReport = h.stored.jobTrackerFailureReportsV1.entries.find(entry => entry.report.requestId === requestId);
+  assert.equal(savedReport?.report.status, "saved", "resolution must be durable before optional file delivery");
+  assert.equal(savedReport.written, false);
+  assert.equal(h.calls.filter(call => call.action === "failure-report" && call.report.status === "saved").length, 1);
+  assert.equal(completed, true, "a confirmed save must not wait for its optional report-file update");
+  assert.ok(h.calls.some(call => call.action === "execute-script" && call.args?.some(value => typeof value === "string" && /saved|added/iu.test(value))),
+    "the user receives the confirmed-save notification while report delivery remains pending");
+});
+
+test("capture reports use bounded redacted reveal and close causes as the main failure reason", async () => {
   const captureRef = "a".repeat(64), apiKey = "sk-proj-" + "S".repeat(24), bearer = "PRIVATE_DIAGNOSTIC_TOKEN";
-  const generic = "The attempted job card became unavailable before capture.";
   for (const site of ["linkedin", "jobright"]) {
     const jobright = site === "jobright", sourceUrl = jobright ? jobrightUrl : "https://www.linkedin.com/jobs/view/123/";
     const tab = { id: jobright ? 9 : 42, url: jobright ? jobrightUrl : "https://www.linkedin.com/jobs/search-results/" };
@@ -519,11 +657,14 @@ test("capture reports retain bounded redacted reveal and close causes without du
         detailAvailability: "unavailable", verificationReason, trackerVersion: "0.8.16", privateDiagnostic: "PRIVATE_RESUME" },
       ...(jobright ? { reasonDetail: verificationReason } : {}) }, jobright ? "foreign" : "linkedin", { url: tab.url, tab });
     assert.equal(response.response.ok, true, site);
+    await deliverReports(h);
     const writes = h.calls.filter(call => call.action === "failure-report");
     assert.equal(writes.length, 1, site);
     const { report, options } = writes[0];
     assert.equal(report.status, "failed"); assert.equal(report.stage, "capture");
-    assert.equal(report.reason, generic); assert.equal(report.error.message, generic); assert.equal(report.error.code, "CARD_UNAVAILABLE");
+    assert.ok(report.reason.startsWith(cause)); assert.ok(report.reason.length <= 2000);
+    assert.equal(report.error.message, report.reason); assert.equal(report.error.code, "CARD_UNAVAILABLE");
+    assert.match(report.reason, /captureRef=\[redacted\] api_key=\[redacted\] Bearer \[redacted\]/u);
     assert.ok(report.job.verificationReason.startsWith(cause));
     assert.equal(report.job.verificationReason.length, 2000);
     assert.match(report.job.verificationReason, /captureRef=\[redacted\] api_key=\[redacted\] Bearer \[redacted\]/u);
@@ -537,17 +678,35 @@ test("capture reports retain bounded redacted reveal and close causes without du
   }
 });
 
+test("a precise description timeout is preserved in the final not-saved report", async () => {
+  const h = harness(); await settle();
+  const reason = "The selected job description did not finish loading within 90 seconds (90-second readiness window).";
+  const result = await h.sendRaw({ type: "KAI_TRACKER_NOT_SAVED", reasonCode: "DETAILS_NOT_CONFIRMED",
+    job: { jobId: "4487040675", company: "Tierra Climate", title: "Senior Optimization Engineer",
+      sourceUrl: "https://www.linkedin.com/jobs/view/4487040675/", detailAvailability: "unavailable", verificationReason: reason } }, "linkedin");
+  assert.equal(result.response.ok, true);
+  await deliverReports(h);
+  const report = h.calls.find(call => call.action === "failure-report").report;
+  assert.equal(report.reason, reason); assert.equal(report.error.message, reason);
+  assert.equal(report.error.code, "DETAILS_NOT_CONFIRMED");
+  assert.equal(report.job.verificationReason, reason);
+  assert.equal(report.job.jobId, "4487040675"); assert.equal(report.job.description, undefined);
+  assert.equal(h.calls.some(call => call.action === "save"), false);
+});
+
 test("Jobright already-captured reports are skipped while actual unavailable cards and LinkedIn reporting stay unchanged", async () => {
   const h = harness({ tabUrl: jobrightUrl }); await settle();
   const job = { jobId: jobrightId, company: 'Already submitted employer', title: 'Engineer', sourceUrl: jobrightUrl, detailAvailability: 'unavailable' };
   const message = { type: 'KAI_TRACKER_NOT_SAVED', job, reasonCode: 'ALREADY_CAPTURED' };
   const response = await h.sendRaw(message, 'foreign', { url: jobrightUrl, tab: { id: 9, url: jobrightUrl } });
   assert.equal(response.response.ok, true);
+  await deliverReports(h);
   const skipped = h.calls.find(call => call.action === 'failure-report').report;
   assert.equal(skipped.status, 'skipped');
   assert.equal(skipped.error.code, 'ALREADY_CAPTURED');
   assert.equal(skipped.reason, 'Skipped: this job was already submitted from this page.');
   assert.equal((await h.sendRaw({ ...message, reasonCode: 'CARD_UNAVAILABLE' }, 'foreign', { url: jobrightUrl })).response.ok, true);
+  await deliverReports(h);
   const unavailable = h.calls.filter(call => call.action === 'failure-report').at(-1).report;
   assert.equal(unavailable.status, 'failed');
   assert.equal(unavailable.error.code, 'CARD_UNAVAILABLE');
@@ -890,7 +1049,7 @@ test("LinkedIn and Jobright collect simultaneously with independent durable clai
   assert.equal(h.stored.jobTrackerResearchV1.length, 2);
 });
 
-test("simultaneous approved LinkedIn and Jobright captures save with their own US experience-selected profiles", async () => {
+test("simultaneous approved LinkedIn and Jobright captures save their independently AI-selected documented profiles", async () => {
   const submitted = new Map();
   const evidence = { linkedin: "5+ years of professional software engineering experience required.",
     jobright: "3 years of professional software engineering experience required." };
@@ -906,13 +1065,14 @@ test("simultaneous approved LinkedIn and Jobright captures save with their own U
       decision: "save", company: job.company, title: job.title,
       role: { eligible: true, category: "software-development", evidence: duties },
       experience: { minimumYears: isJobright ? 3 : 5, scope: isJobright ? "senior" : "ordinary", evidence: isJobright ? evidence.jobright : evidence.linkedin },
+      profileSelection: profileChoice(isJobright ? "jagjeet" : "kevin"),
       application: { url: `https://careers.example.com/jobs/${isJobright ? "jobright-three" : "linkedin-five"}`, company: job.company,
         title: job.title, applicationsOpen: true, free: true, evidence: "Open application form observed with submit button." }
     } }) };
   } });
   const liJob = { ...engineeringJob, sourceUrl: linkedinTab.url, company: "US LinkedIn Five", title: "Software Engineer",
     description: `${duties} ${evidence.linkedin}`, selectedRegion: "us", selectedRegionSource: "search-control" };
-  const jrJob = { ...jobrightJob, company: "US Jobright Three", title: "Senior Software Engineer", description: `${duties} ${evidence.jobright}` };
+  const jrJob = { ...jobrightJob, company: "US Jobright Three", title: "Software Engineer", description: `${duties} ${evidence.jobright}` };
   const captures = await Promise.all([[linkedinTab, liJob], [jobrightTab, jrJob]].map(([tab, job]) =>
     sendFromTab(h, tab, { type: "KAI_TRACKER_CAPTURE", job, runId: collection(h, tab.id).id })));
   assert.ok(captures.every(capture => capture.response.ok && capture.response.result.status === "researching"));
@@ -927,6 +1087,136 @@ test("simultaneous approved LinkedIn and Jobright captures save with their own U
   assert.equal(h.calls.filter(call => call.action === "save-claim" && call.operation === "acquire").length, 2);
   assert.equal(h.calls.filter(call => call.action === "save-claim" && call.operation === "settle").length, 2);
   assert.equal(collections(h).length, 2);
+});
+
+for (const blockedUI of ["styles", "toast", "title", "profile-popup"]) {
+  test(`hung ${blockedUI} delivery cannot hold research outcomes or a later capture`, async (t) => {
+    const submitted = new Map();
+    const fiveYears = "5+ years of professional software engineering experience required.";
+    const threeYears = "3 years of professional software engineering experience required.";
+    let releaseUI;
+    const pendingUI = new Promise(resolve => { releaseUI = resolve; });
+    t.after(() => releaseUI({ ok: true }));
+    const h = await dualCollectorHarness({
+      snapshots: [{ companies: ["Acme"], revision: "r1" }, () => new Promise(() => {})],
+      failureReportSave: report => report.status === "saved" ? new Promise(() => {}) : { written: true },
+      researchFetch: async (url, options) => {
+        if (options.method === "POST") {
+          const body = JSON.parse(options.body); submitted.set(body.requestId, body.job);
+          return { ok: true, json: async () => ({ state: "queued" }) };
+        }
+        const job = submitted.get(String(url).split("/").at(-1));
+        assert.ok(job);
+        const jobright = job.sourceUrl.startsWith("https://jobright.ai/");
+        return { ok: true, json: async () => ({ state: "completed", completedAt: new Date().toISOString(), result: {
+          decision: "save", company: job.company, title: job.title,
+          role: { eligible: true, category: "software-development", evidence: duties },
+          experience: { minimumYears: jobright ? 3 : 5, scope: jobright ? "senior" : "ordinary", evidence: jobright ? threeYears : fiveYears },
+          profileSelection: profileChoice(jobright ? "jagjeet" : "kevin"),
+          application: { url: `https://careers.example.com/jobs/${jobright ? "three" : "five"}`, company: job.company,
+            title: job.title, applicationsOpen: true, free: true, evidence: "Open application form observed with submit button." }
+        } }) };
+      }
+    });
+    const liJob = { ...engineeringJob, sourceUrl: linkedinTab.url, company: "Optional UI Five", title: "Software Engineer",
+      description: `${duties} ${fiveYears}`, selectedRegion: "us", selectedRegionSource: "search-control" };
+    const jrJob = { ...jobrightJob, company: "Optional UI Three", title: "Software Engineer", description: `${duties} ${threeYears}` };
+    const uiCalls = [];
+    if (blockedUI === "styles") {
+      h.chrome.tabs.query = async () => [linkedinTab, jobrightTab];
+      const send = h.chrome.tabs.sendMessage;
+      h.chrome.tabs.sendMessage = (tabId, message) => {
+        if (message.type !== "KAI_TRACKER_REFRESH_STYLES") return send(tabId, message);
+        uiCalls.push({ tabId, message, snapshotDurable: h.stored[SNAPSHOT_KEY].companies.includes(liJob.company) });
+        return pendingUI;
+      };
+    } else if (blockedUI === "toast") {
+      const execute = h.chrome.scripting.executeScript;
+      h.chrome.scripting.executeScript = options => {
+        if (options.func?.name !== "showShortcutToast") return execute(options);
+        uiCalls.push({ tabId: options.target.tabId, message: options.args[0] });
+        return pendingUI;
+      };
+    } else if (blockedUI === "title") {
+      h.chrome.action.setTitle = options => { uiCalls.push(options); return pendingUI; };
+    } else {
+      h.chrome.runtime.sendMessage = message => {
+        const persisted = h.stored.jobTrackerResearchV1.find(record => record.job.jobId === message.jobId);
+        uiCalls.push({ ...message, persistedProfile: persisted?.profile });
+        return pendingUI;
+      };
+    }
+    const first = await sendFromTab(h, linkedinTab, { type: "KAI_TRACKER_CAPTURE", job: liJob, runId: collection(h, linkedinTab.id).id });
+    assert.equal(first.response.ok, true);
+    await settle();
+    h.context.fixtureReportJob = clone(liJob);
+    h.context.fixtureReportDetails = { requestId: first.response.result.requestId, status: "pending", stage: "research",
+      reason: "Research was pending.", willRetry: true, sheetUrl: "applicantally-file:00000000-0000-0000-0000-000000000001" };
+    await vm.runInContext("failureReports.record(fixtureReportJob, fixtureReportDetails)", h.context);
+    let firstPollFinished = false;
+    void vm.runInContext("researchClient.poll()", h.context).then(() => { firstPollFinished = true; });
+    await settle();
+    assert.equal(firstPollFinished, true, "an unresolved optional UI promise cannot hold the research queue");
+    const resolvedReport = h.stored.jobTrackerFailureReportsV1.entries.find(entry => entry.report.requestId === first.response.result.requestId);
+    assert.equal(resolvedReport?.report.status, "saved", "the saved-report resolution remains durable");
+    assert.ok(uiCalls.length, "the unavailable UI path was actually attempted");
+    if (blockedUI === "styles") assert.ok(uiCalls.every(call => call.snapshotDurable), "the duplicate snapshot is durable before styling");
+    if (blockedUI === "profile-popup") assert.ok(uiCalls.every(call => call.persistedProfile === call.profile), "profile selection is durable before notifying a popup");
+    let second;
+    void sendFromTab(h, jobrightTab, { type: "KAI_TRACKER_CAPTURE", job: jrJob, runId: collection(h, jobrightTab.id).id })
+      .then(response => { second = response; });
+    await settle();
+    assert.equal(second?.response?.ok, true, "a later job receives its durable capture acknowledgement while UI remains hung");
+    let secondPollFinished = false;
+    void vm.runInContext("researchClient.poll()", h.context).then(() => { secondPollFinished = true; });
+    await settle();
+    assert.equal(secondPollFinished, true);
+    const saves = h.calls.filter(call => call.action === "save");
+    assert.equal(saves.length, 2);
+    for (const [job, profile, response] of [[liJob, "kevin", first], [jrJob, "jagjeet", second]]) {
+      const save = saves.find(call => call.company === job.company);
+      assert.equal(save.job.title, job.title); assert.equal(save.job.description, job.description);
+      assert.equal(save.options.profile, profile); assert.equal(save.options.requestId, response.response.result.requestId);
+      assert.equal(save.options.trashed, undefined);
+      const persisted = h.stored.jobTrackerResearchV1.find(record => record.requestId === save.options.requestId);
+      assert.equal(persisted.profile, profile); assert.equal(persisted.state, "saved"); assert.equal(persisted.terminal, true);
+    }
+    assert.ok(h.calls.some(call => call.action === "execute-script" && call.target?.frameIds?.[0] === 0),
+      "the essential Jobright identity injection still runs independently of optional toast injection");
+    const nextUrl = jobrightUrl.replace(jobrightId, "6ad79ccb52aa6152bb69d5ce");
+    h.tabStates[jobrightTab.id].url = nextUrl;
+    releaseUI({ ok: true }); await settle();
+    await vm.runInContext("researchClient.poll()", h.context);
+    const stale = await sendFromTab(h, { ...jobrightTab, url: nextUrl }, { type: "KAI_TRACKER_CAPTURE", job: jrJob });
+    assert.equal(stale.response.ok, false); assert.equal(stale.response.error.code, "TRACKER_IDENTITY_MISMATCH");
+    assert.equal(h.calls.filter(call => call.action === "save").length, 2, "late UI delivery cannot duplicate or save a stale selection");
+    assert.ok(h.stored.jobTrackerResearchV1.every(record => record.state === "saved" && record.terminal));
+  });
+}
+
+test("a closed or hung popup does not delay a persisted country-profile capture selection", async () => {
+  for (const failure of ["pending", "rejected", "synchronous"]) {
+    const h = harness({ profiles: ["michal-stefanow-2page"], researchFetch: successfulResearch });
+    await settle();
+    const messages = [];
+    h.chrome.runtime.sendMessage = message => {
+      messages.push({ message, persistedProfile: h.stored.jobTrackerResearchV1[0]?.profile });
+      if (failure === "pending") return new Promise(() => {});
+      if (failure === "synchronous") throw new Error("Popup was closed");
+      return Promise.reject(new Error("Popup was closed"));
+    };
+    let capture;
+    void h.send({ type: "KAI_TRACKER_SAVE", job: { ...engineeringJob, selectedRegion: "uk", selectedRegionSource: "search-control" } }, "popup")
+      .then(response => { capture = response; });
+    await settle();
+    assert.equal(capture?.ok, true, failure); assert.equal(capture.result.profile, "michal-stefanow-2page", failure);
+    assert.equal(messages.length, 1, failure);
+    assert.equal(messages[0].persistedProfile, "michal-stefanow-2page", failure);
+    await vm.runInContext("researchClient.poll()", h.context);
+    assert.equal(h.calls.filter(call => call.action === "save").length, 1, failure);
+    assert.equal(h.calls.find(call => call.action === "save").options.profile, "michal-stefanow-2page", failure);
+    assert.equal(h.stored.jobTrackerResearchV1[0].state, "saved", failure);
+  }
 });
 
 test("two active runs reject cross-tab run IDs and checkpoints without changing either history", async () => {
@@ -1334,4 +1624,109 @@ test("a stopped run or a replaced document, selected job or search discards late
     assert.equal(result.result, undefined, change);
     assertDescriptionReadOnly(h);
   }
+});
+
+test("a collection finish retains a durable bounded summary after session state is cleared and the worker restarts", async () => {
+  const h = await dualCollectorHarness();
+  const run = collection(h, jobrightTab.id), peer = clone(collection(h, linkedinTab.id));
+  const response = await sendFromTab(h, jobrightTab, { type: "KAI_TRACKER_RUN_END", runId: run.id,
+    reason: "Finished — reached the last results page.", counts: { saved: 2, researching: 3, skipped: 4 }, visitedCount: 9, hidden: true,
+    searchKey: "private-search", filterKey: "private-filters", client: "private-client", captureRef: "private-capture" });
+  assert.equal(response.response.result.stopped, true);
+  assert.equal(collection(h, jobrightTab.id), null);
+  assert.deepEqual(collection(h, linkedinTab.id), peer);
+  const outcome = h.stored.jobTrackerCollectionOutcomesV1[0];
+  assert.equal(outcome.sourceSite, "jobright"); assert.equal(outcome.runId, run.id);
+  assert.equal(outcome.outcome, "finished"); assert.equal(outcome.reason, "Finished — reached the last results page.");
+  assert.ok(Number.isFinite(Date.parse(outcome.endedAt)));
+  assert.deepEqual(outcome.counts, { saved: 2, researching: 3, skipped: 4 });
+  assert.equal(outcome.visitedCount, 9); assert.equal(outcome.hidden, true);
+  assert.deepEqual(Object.keys(outcome).sort(), ["sourceSite", "runId", "endedAt", "outcome", "reason", "counts", "visitedCount", "hidden"].sort());
+  const resumed = harness({ stored: h.stored }); await settle();
+  const status = await resumed.send({ type: "KAI_TRACKER_STATUS" }, "popup");
+  assert.equal(status.result.configured, true);
+  assert.deepEqual(clone(status.result.collectionOutcomes), [outcome]);
+  assert.equal(JSON.stringify(outcome).includes("private-"), false);
+});
+
+test("failed collection reasons remain available after their transient toast and redact private data", async () => {
+  const h = await dualCollectorHarness();
+  const run = collection(h, jobrightTab.id);
+  const reason = "More Jobright results may still be loading. captureRef=private-capture client=private-client " +
+    "https://unrelated.example/path?token=secret " + "x".repeat(700);
+  await sendFromTab(h, jobrightTab, { type: "KAI_TRACKER_RUN_END", runId: run.id, reason,
+    counts: { saved: -1, researching: 50_000, skipped: "9" }, visitedCount: Infinity });
+  const status = await h.send({ type: "KAI_TRACKER_STATUS" }, "popup");
+  const outcome = status.result.collectionOutcomes[0];
+  assert.equal(outcome.outcome, "failed"); assert.equal(outcome.reason.length, 500);
+  assert.match(outcome.reason, /^More Jobright results may still be loading\./);
+  assert.doesNotMatch(outcome.reason, /private-|unrelated\.example|token=secret/);
+  assert.deepEqual(clone(outcome.counts), { saved: 0, researching: 0, skipped: 0 });
+  assert.equal(outcome.visitedCount, 0);
+});
+
+test("stopping a collector logs once and only its owning late terminal can refine the reason", async () => {
+  const h = await dualCollectorHarness();
+  const run = collection(h, jobrightTab.id), peer = clone(collection(h, linkedinTab.id));
+  await h.context.stopActiveCollection(jobrightTab.id);
+  const first = clone(h.stored.jobTrackerCollectionOutcomesV1[0]);
+  assert.equal(first.outcome, "stopped");
+  await sendFromTab(h, linkedinTab, { type: "KAI_TRACKER_RUN_END", runId: run.id, reason: "Forged terminal." });
+  await sendFromTab(h, jobrightTab, { type: "KAI_TRACKER_RUN_END", runId: run.id, reason: "Forged frame." }, { frameId: 1 });
+  assert.deepEqual(h.stored.jobTrackerCollectionOutcomesV1, [first]);
+  assert.deepEqual(collection(h, linkedinTab.id), peer);
+  await sendFromTab(h, jobrightTab, { type: "KAI_TRACKER_RUN_END", runId: run.id,
+    reason: "Stopped — you selected a job.", hidden: true });
+  const refined = clone(h.stored.jobTrackerCollectionOutcomesV1[0]);
+  assert.equal(refined.reason, "Stopped — you selected a job."); assert.equal(refined.endedAt, first.endedAt);
+  assert.equal(refined.hidden, true); assert.equal(h.stored.jobTrackerCollectionOutcomesV1.length, 1);
+  await h.context.toggleJobCollection(jobrightTab);
+  const replacement = clone(collection(h, jobrightTab.id));
+  await sendFromTab(h, jobrightTab, { type: "KAI_TRACKER_RUN_END", runId: run.id, reason: "Late obsolete failure." });
+  assert.deepEqual(collection(h, jobrightTab.id), replacement);
+  assert.deepEqual(h.stored.jobTrackerCollectionOutcomesV1, [refined]);
+});
+
+test("collection terminal history keeps only the ten most recent runs", async () => {
+  const h = harness(); await settle();
+  const ended = [];
+  for (let index = 0; index < 12; index++) {
+    await h.context.toggleJobCollection(linkedinTab);
+    const run = collection(h, linkedinTab.id); ended.push(run.id);
+    await sendFromTab(h, linkedinTab, { type: "KAI_TRACKER_RUN_END", runId: run.id, reason: `Finished — run ${index}.` });
+  }
+  const status = await h.send({ type: "KAI_TRACKER_STATUS" }, "popup");
+  assert.equal(h.stored.jobTrackerCollectionOutcomesV1.length, 10);
+  assert.deepEqual(status.result.collectionOutcomes.map(outcome => outcome.runId), ended.slice(-10));
+});
+
+test("a failed terminal diagnostic write does not stop a peer or leave the ended collector running", async () => {
+  const h = await dualCollectorHarness();
+  const run = collection(h, jobrightTab.id), peer = clone(collection(h, linkedinTab.id));
+  const originalSet = h.chrome.storage.local.set;
+  h.chrome.storage.local.set = async value => {
+    if (Object.hasOwn(value, "jobTrackerCollectionOutcomesV1")) throw new Error("Local diagnostics unavailable");
+    return originalSet(value);
+  };
+  const result = await sendFromTab(h, jobrightTab, { type: "KAI_TRACKER_RUN_END", runId: run.id, reason: "Finished — reached the last results page." });
+  assert.equal(result.response.ok, true);
+  assert.equal(collection(h, jobrightTab.id), null);
+  assert.deepEqual(collection(h, linkedinTab.id), peer);
+  const status = await h.send({ type: "KAI_TRACKER_STATUS" }, "popup");
+  assert.equal(status.result.configured, true); assert.deepEqual(clone(status.result.collectionOutcomes), []);
+});
+
+test("a late terminal cannot resurrect an outcome already evicted from bounded history", async () => {
+  const h = harness(); await settle();
+  const ended = [];
+  for (let index = 0; index < 11; index++) {
+    await h.context.toggleJobCollection(linkedinTab);
+    const run = collection(h, linkedinTab.id); ended.push(run.id);
+    await sendFromTab(h, linkedinTab, { type: "KAI_TRACKER_RUN_END", runId: run.id, reason: `Finished — run ${index}.` });
+    if (index === 1) await sendFromTab(h, linkedinTab, { type: "KAI_TRACKER_RUN_END", runId: ended[0], reason: "Finished — early run refined." });
+  }
+  assert.deepEqual(h.stored.jobTrackerCollectionOutcomesV1.map(outcome => outcome.runId), ended.slice(-10));
+  const before = clone(h.stored.jobTrackerCollectionOutcomesV1);
+  await sendFromTab(h, linkedinTab, { type: "KAI_TRACKER_RUN_END", runId: ended[0], reason: "Late obsolete terminal." });
+  assert.deepEqual(h.stored.jobTrackerCollectionOutcomesV1, before);
 });

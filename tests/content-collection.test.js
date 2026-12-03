@@ -331,6 +331,7 @@ test("unreadable selected descriptions report bounded layout diagnostics and con
   assert.ok(report.job.descriptionDiagnostics.length <= 6000);
   const diagnostics = JSON.parse(report.job.descriptionDiagnostics);
   assert.equal(diagnostics.descriptionLength, 0);
+  assert.match(report.job.verificationReason, /description did not finish loading within 90 seconds/u);
   assert.ok(diagnostics.root);
   assert.equal(report.job.description, undefined);
   assert.deepEqual(h.captures.map(entry => entry.job.jobId), ["2"]);
@@ -371,14 +372,77 @@ test("a public description response arriving after Stop cannot capture or dismis
   assert.equal(h.captures.length, 0); assert.deepEqual(h.dismissals, []);
 });
 
-test("the previous description remains stale even when an exact public fallback returns it for a different ID", async (t) => {
+test("an independently verified public job may legitimately share the previous job's description", async (t) => {
   const first = item(1);
   const h = fixture(t, [[first, item(2, { description: "" }), item(3)]], { publicDescription: { description: first.description } });
   await h.advance(220000);
-  assert.deepEqual(h.captures.map(entry => entry.job.jobId), ["1", "3"]);
+  assert.deepEqual(h.captures.map(entry => entry.job.jobId), ["1", "2", "3"]);
+  assert.equal(h.captures[1].job.description, first.description.trim());
+  assert.equal(h.captures[1].job.selectorsUsed.description, "verified-public-job-page");
+  assert.equal(h.messages.some(message => message.type === "KAI_TRACKER_NOT_SAVED"), false);
+});
+
+test("a public selector marker alone cannot authorize a different job's unchanged body", async (t) => {
+  const h = fixture(t, [[item(101, identicalBigId), item(102, identicalBigId), item(103)]]);
+  const original = h.window.LinkedInJobScraper;
+  h.window.LinkedInJobScraper = { ...original, scrape(...args) {
+    const job = original.scrape(...args);
+    return { ...job, selectorsUsed: { ...job.selectorsUsed, description: "verified-public-job-page" } };
+  } };
+  await h.advance(300000);
+  assert.deepEqual(h.captures.map(entry => entry.job.jobId), ["101", "103"]);
   const report = h.messages.find(message => message.type === "KAI_TRACKER_NOT_SAVED");
-  assert.equal(report?.job.jobId, "2");
-  assert.match(report?.job.verificationReason, /previous job/);
+  assert.match(report.job.verificationReason, /previous job's description/u);
+  assert.doesNotMatch(report.job.verificationReason, /description did not (?:become ready|finish loading)/u);
+});
+
+for (const virtualization of ["detached", "recycled"]) test(`owned exact LinkedIn details survive a ${virtualization} results card`, async (t) => {
+  const h = fixture(t, [[item(4487041030, { company: "Serco", title: "Experienced Infrastructure Engineer" })]]);
+  await h.advance(12000);
+  assert.equal(h.captures.length, 0, "the selected description is still being reviewed");
+  const card = h.document.querySelector("[data-job-id]");
+  if (virtualization === "detached") card.remove();
+  else {
+    card.setAttribute("data-job-id", "777"); card.setAttribute("data-occludable-job-id", "777");
+    card.querySelector("a").href = "/jobs/view/777/";
+    card.querySelector("a").textContent = "Unrelated Vacancy";
+    card.querySelector("p").textContent = "Unrelated Employer";
+  }
+  await h.advance(20000);
+  assert.deepEqual(h.captures.map(entry => entry.job.jobId), ["4487041030"]);
+  assert.equal(h.captures[0].job.company, "Serco");
+  assert.equal(h.captures[0].job.title, "Experienced Infrastructure Engineer");
+  assert.equal(h.messages.some(message => message.type === "KAI_TRACKER_NOT_SAVED" && message.job.jobId === "4487041030"), false);
+  assert.deepEqual(h.dismissals, [], "a removed or recycled list node is never dismissed as the original posting");
+  h.document.dispatchEvent(new h.window.KeyboardEvent("keydown", { key: "Escape" }));
+});
+
+test("losing a selected card never authorizes details for another job", async (t) => {
+  const target = item(4487041030, { company: "Serco", title: "Experienced Infrastructure Engineer" });
+  const h = fixture(t, [[target]], { detailTransition(job, context) {
+    context.renderDetails({ ...job, id: "777", company: "Other employer", title: "Other role" });
+    context.document.querySelector("[data-job-id]").remove();
+  } });
+  await h.advance(200000);
+  assert.equal(h.captures.length, 0);
+  const report = h.messages.find(message => message.type === "KAI_TRACKER_NOT_SAVED");
+  assert.equal(report.job.jobId, target.id);
+  assert.equal(report.job.description, undefined);
+  assert.match(report.job.verificationReason, /removed or recycled.*identifies another job/u);
+  assert.match(report.job.verificationReason, /timed out after 90 seconds/u);
+  assert.doesNotMatch(report.job.verificationReason, /description did not (?:become ready|finish loading)/u);
+});
+
+for (const interruption of ["Stop", "search change"]) test(`a virtualized selected card cannot continue after ${interruption}`, async (t) => {
+  const h = fixture(t, [[item(1)]]);
+  await h.advance(12000);
+  h.document.querySelector("[data-job-id]").remove();
+  if (interruption === "Stop") h.document.dispatchEvent(new h.window.KeyboardEvent("keydown", { key: "Escape" }));
+  else h.window.history.replaceState({}, "", "https://www.linkedin.com/jobs/search-results/?keywords=another-search");
+  await h.advance(200000);
+  assert.equal(h.captures.length, 0);
+  assert.deepEqual(h.dismissals, []);
+  assert.match(h.notices.at(-1).text, /stopped/iu);
 });
 
 test("lazy descriptions below the viewport load when their selected About section is revealed", async (t) => {
@@ -389,6 +453,17 @@ test("lazy descriptions below the viewport load when their selected About sectio
   assert.ok(h.detailReveals.length > 0, "the selected details pane is revealed without selecting another card");
   await h.advance(200000);
   assert.deepEqual(h.captures.map(entry => entry.job.jobId), ["1", "2"]);
+  assert.equal(h.messages.some(message => message.type === "KAI_TRACKER_NOT_SAVED"), false);
+});
+
+test("a description arriving near the readiness deadline still settles and receives a full review", async (t) => {
+  const h = fixture(t, [[item(1)]], { lazyDescriptionDelay: 85000 });
+  await h.advance(85000);
+  assert.equal(h.captures.length, 0);
+  assert.equal(h.messages.some(message => message.type === "KAI_TRACKER_NOT_SAVED"), false);
+  await h.advance(100000);
+  assert.deepEqual(h.captures.map(entry => entry.job.jobId), ["1"]);
+  assert.ok(h.captures[0].time >= h.detailReveals[0].time + 85000 + 5000);
   assert.equal(h.messages.some(message => message.type === "KAI_TRACKER_NOT_SAVED"), false);
 });
 
