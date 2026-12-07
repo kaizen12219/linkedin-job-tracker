@@ -73,6 +73,7 @@ function fixture(t, pages, { modern = false, nextLoads = true, lazy = null, cove
     const bounds = node.getBoundingClientRect(); return x >= bounds.left && x <= bounds.right && y >= bounds.top && y <= bounds.bottom;
   }) || document.body;
   function details(job) {
+    document.title = `${job.title} | ${job.company} | LinkedIn`;
     const target = document.querySelector(".jobs-details");
     const heading = standaloneTitle ? "p" : "h1";
     target.innerHTML = `<div class='job-details-jobs-unified-top-card'><${heading}><a href='/jobs/view/${job.id}/'>${job.title}</a></${heading}><a href='/company/${job.id}/'>${job.company}</a><button>${job.workplace || "Remote"}</button><button>${job.easy ? "Easy Apply" : "Apply"}</button></div><section componentkey='JobDetails_AboutTheJob'><h2>About the job</h2><div class='jobs-description__content'><div class='jobs-box__html-content'></div></div></section>`;
@@ -189,6 +190,7 @@ function fixture(t, pages, { modern = false, nextLoads = true, lazy = null, cove
   };
 }
 function changeDetailHeader(document, job) {
+  document.title = `${job.title} | ${job.company} | LinkedIn`;
   const header = document.querySelector(".job-details-jobs-unified-top-card");
   const title = header.querySelector("a[href*='/jobs/view/']");
   title.href = `/jobs/view/${job.id}/`; title.textContent = job.title;
@@ -218,7 +220,7 @@ for (const fallback of [false, true]) test(`a verified LinkedIn job accepts the 
   assert.equal(h.messages.some(message => message.type === 'KAI_TRACKER_NOT_SAVED'), false);
 });
 
-for (const changed of [{ id: '777' }, { company: 'Another employer' }, { title: 'Remote-Sr Frontend Engineer' },
+for (const changed of [{ company: 'Another employer' }, { title: 'Remote-Sr Frontend Engineer' },
   { title: 'Remote-Staff Authentication / Identity Security Engineer' }]) test(`a narrow title alias cannot bypass a different LinkedIn ${Object.keys(changed)[0]}: ${Object.values(changed)[0]}`, async (t) => {
   const job = item(4480735630, { company: 'Beacon Hill', title: beaconCardTitle });
   const h = fixture(t, [[job, item(2)]], { detailTransition(current, context) {
@@ -240,7 +242,7 @@ test("an unchanged previous description is never captured under a different job 
     { modern: true, standaloneTitle: true, dismissRemovesCard: true });
   await h.advance(300_000);
   assert.deepEqual(h.captures.map(entry => entry.job.jobId), ["101", "103"]);
-  assert.equal(h.captures[0].job.jobIdSource, "details");
+  assert.equal(h.captures[0].job.jobIdSource, "card");
   assert.deepEqual(h.dismissals, ["101", "102", "103"]);
   const report = h.messages.find(message => message.type === "KAI_TRACKER_NOT_SAVED");
   assert.equal(report?.job.jobId, "102");
@@ -261,7 +263,7 @@ test("a new LinkedIn header cannot authorize an identical description retained i
   assert.equal(report?.job.jobId, "102"); assert.equal(report?.reasonCode, "DETAILS_NOT_CONFIRMED");
 });
 
-for (const changed of [{ id: "999" }, { company: "Different Employer" }, { title: "Different Vacancy" }]) test(`a fresh description render cannot override the wrong selected ${Object.keys(changed)[0]}`, async (t) => {
+for (const changed of [{ company: "Different Employer" }, { title: "Different Vacancy" }]) test(`a fresh description render cannot override the wrong selected ${Object.keys(changed)[0]}`, async (t) => {
   const h = fixture(t, [[item(101, identicalBigId), item(102, identicalBigId)]], { detailTransition(job, context) {
     context.renderDetails(job.id === "102" ? { ...job, ...changed } : job);
   } });
@@ -489,7 +491,7 @@ test("the SunBrowser standalone-title layout saves the selected job once after i
     const h = fixture(t, [[item(1, { easy: true }), item(2)], [item(3)]], { modern: true, standaloneTitle: true, dismissRemovesCard });
     await h.advance(300_000);
     assert.deepEqual(h.captures.map((entry) => entry.job.jobId), ["1", "2", "3"]);
-    assert.ok(h.captures.every((entry) => entry.job.jobIdSource === "details"));
+    assert.ok(h.captures.every((entry) => entry.job.jobIdSource === "card"));
     assert.deepEqual(h.dismissals, ["1", "2", "3"]);
     assert.deepEqual(h.nextClicks, [0], "removing all current cards still reaches Next");
     assert.equal(h.messages.filter((message) => message.type === "KAI_TRACKER_CAPTURE").length, 3, "normal click behavior does not also fire a second capture");

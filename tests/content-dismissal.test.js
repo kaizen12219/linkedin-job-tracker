@@ -129,17 +129,19 @@ function harness(cards, options = {}) {
   };
 }
 
-test("a user card selection waits for the matching detail identity and captures once", async () => {
+test("a user card selection waits for the matching tab title and new description and captures once", async () => {
   const target = card("Mews", "123"); target.title = "Product Builder - Fintech";
   let details = { jobId: "999", company: target.company, title: target.title, description: "Previous job description" };
   const app = harness([target], { scrape: () => details });
   app.states.delete("Mews"); app.click(target, { isTrusted: true }); await app.advance(0);
   assert.equal(app.messages.filter((message) => message.type === "KAI_TRACKER_CAPTURE").length, 0);
-  details = { ...details, jobId: "123", jobIdSource: "query" }; await app.advance(200);
+  app.document.title = "Product Builder - Fintech | Mews | LinkedIn";
+  details = { ...details, jobId: "999", jobIdSource: "query" }; await app.advance(200);
   assert.equal(app.messages.filter((message) => message.type === "KAI_TRACKER_CAPTURE").length, 0);
-  details = { ...details, jobIdSource: "details", description: "Current description" }; await app.advance(200);
+  details = { ...details, description: "Current description" }; await app.advance(200);
   await app.advance(1000);
   assert.equal(app.messages.filter((message) => message.type === "KAI_TRACKER_CAPTURE").length, 1);
+  assert.equal(app.messages.find(message => message.type === "KAI_TRACKER_CAPTURE").job.jobId, "123");
   app.click(target, { isTrusted: true }); await app.advance(200);
   assert.equal(app.messages.filter((message) => message.type === "KAI_TRACKER_CAPTURE").length, 1);
   await app.advance(15_000);
@@ -153,6 +155,7 @@ test("manual LinkedIn capture accepts only the narrow same-job Senior/Remote-Sr 
   const app = harness([target], { identityTitle, scrape: () => details, onSelect() {
     details = { ...details, jobId: '4480735630', title: 'Remote-Sr Authentication / Identity Security Engineer', description: 'Build secure production authentication and identity integrations.' };
   } });
+  app.document.title = 'Remote-Sr Authentication / Identity Security Engineer | Beacon Hill | LinkedIn';
   app.states.delete('Beacon Hill');
   app.click(target, { isTrusted: true });
   await app.advance(1500);
@@ -168,6 +171,7 @@ test("manual selection waits for changed description text even if the header and
   let details = { jobId: "101", jobIdSource: "details", company: "BigID", title: target.title,
     description: "Design and build production data services and maintain automated tests.", descriptionRenderId: "previous-render" };
   const app = harness([target], { scrape: () => details, collector: { descriptionIsCurrent: require("../src/job-collector.js").descriptionIsCurrent } });
+  app.document.title = "Senior Software Engineer | BigID | LinkedIn";
   app.states.delete("BigID"); app.click(target, { isTrusted: true });
   details = { ...details, jobId: "102", company: "BIGID", title: "SENIOR SOFTWARE ENGINEER" };
   await app.advance(1000);
@@ -198,7 +202,7 @@ test("an intended manual selection reports an expired details check once without
   assert.equal(reports[0].job.jobId, "123"); assert.equal(reports[0].job.company, "Mews");
   assert.equal(reports[0].job.sourceUrl, "https://www.linkedin.com/jobs/view/123/");
   assert.equal(reports[0].job.detailAvailability, "unavailable"); assert.equal(reports[0].job.description, undefined);
-  assert.match(reports[0].job.verificationReason, /detail ID, company or title does not match.*timed out after 90 seconds/u);
+  assert.match(reports[0].job.verificationReason, /tab title does not match.*timed out after 90 seconds/u);
   assert.doesNotMatch(reports[0].job.verificationReason, /description did not finish loading/u);
   await app.advance(15_000);
   assert.equal(app.messages.filter((message) => message.type === "KAI_TRACKER_NOT_SAVED").length, 1);
@@ -210,6 +214,7 @@ test("a manual empty-description timeout names the loading failure and its bound
   let details = { jobId: "999", jobIdSource: "details", company: target.company, title: target.title, description: "Previous job" };
   const app = harness([target], { scrape: () => details, onSelect() { details = { ...details, jobId: "123", description: "" }; } });
   app.states.delete("Mews"); app.click(target, { isTrusted: true });
+  app.document.title = `${target.title} | ${target.company} | LinkedIn`;
   await app.advance(95000);
   const reports = app.messages.filter(message => message.type === "KAI_TRACKER_NOT_SAVED");
   assert.equal(reports.length, 1);
@@ -222,6 +227,7 @@ test("a slow manual description can load while hidden and Escape cancels another
   let details = { jobId: "999", jobIdSource: "details", company: target.company, title: target.title, description: "Previous description" };
   const app = harness([target], { scrape: () => details });
   app.states.delete("Mews"); app.click(target, { isTrusted: true });
+  app.document.title = `${target.title} | ${target.company} | LinkedIn`;
   app.document.hidden = true;
   await app.advance(60000);
   assert.equal(app.messages.some(message => message.type === "KAI_TRACKER_NOT_SAVED"), false);

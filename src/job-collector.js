@@ -99,11 +99,11 @@
         run.detailFailure = adapter.detailFailure?.(record) || run.detailFailure;
         return null;
       }
-      const job = adapter.scrape();
+      const job = adapter.readSelectedJob ? adapter.readSelectedJob(record) : adapter.scrape();
       const key = (value) => String(value || "").replace(/\s+/gu, " ").trim().toLocaleLowerCase("en-US");
-      if (!job || job.jobIdSource === "query" || String(job.jobId) !== record.id ||
+      if (!job || (!adapter.readSelectedJob && (job.jobIdSource === "query" || String(job.jobId) !== record.id ||
         key(job.company) !== key(record.company) || (typeof adapter.titleMatches === "function"
-          ? adapter.titleMatches(job.title, record.title) !== true : key(job.title) !== key(record.title))) {
+          ? adapter.titleMatches(job.title, record.title) !== true : key(job.title) !== key(record.title))))) {
         run.detailFailure = adapter.detailFailure?.(record) || "The rendered details do not match the selected job's ID, title, and company.";
         return null;
       }
@@ -112,7 +112,7 @@
         prepareDetails(run, record);
         return null;
       }
-      if (!descriptionIsCurrent(job, previous) && adapter.descriptionVerified?.(job, record) !== true) {
+      if (!(adapter.descriptionIsCurrent || descriptionIsCurrent)(job, previous) && adapter.descriptionVerified?.(job, record) !== true) {
         run.detailFailure = "The selected job still shows the previous job's description; waiting for its own description to load.";
         prepareDetails(run, record);
         return null;

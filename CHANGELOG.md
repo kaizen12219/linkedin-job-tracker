@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.11.2 — 2026-12-07
+
+- Confirm LinkedIn card loads by matching the tab title to the selected role and company, then wait for the new description. Use the selected card’s posting link for capture.
+
 ## 0.11.1 — 2026-11-11
 
 - Keep profile-selection explanations out of the job's Notes/Info field, including unresolved selections. Retain the selected profile, overall-years checks and explanations in the research record; keep unresolved explanations available in the capture result.
