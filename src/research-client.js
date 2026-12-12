@@ -1,6 +1,6 @@
 (function exposeJobResearchClient(root) {
   "use strict";
-  const ENDPOINT = "http://127.0.0.1:8787/job-research";
+  const ENDPOINT = "http://127.0.0.1:8789/job-research";
   const STORAGE_KEY = "jobTrackerResearchV1";
   const CLIENT_KEY = "jobTrackerResearchClientV1";
   const MODEL_KEY = "jobTrackerResearchModelV1";
@@ -220,11 +220,11 @@
     }
     async function workerIsReady() {
       try {
-        const response = await fetchImpl("http://127.0.0.1:8787/", {
+        const response = await fetchImpl("http://127.0.0.1:8789/", {
           method: "GET", redirect: "error", cache: "no-store", signal: AbortSignal.timeout(2000)
         });
         const service = await response.json();
-        return response.ok && service?.name === "resume-template-gated-builder" &&
+        return response.ok && service?.name === "linkedin-job-tracker-research" &&
           Array.isArray(service.tools) && service.tools.includes("complete_job_capture");
       } catch { return false; }
     }
@@ -233,7 +233,7 @@
       recovery = (async () => {
         // A working service does not depend on the optional native starter.
         if (await workerIsReady()) return { status: "ready", alreadyRunning: true };
-        const missing = () => Object.assign(new Error("The recovery helper is not installed. Run scripts/install-research-helper.cmd once from your extension folder, then reconnect."), { code: "RESEARCH_HELPER_MISSING" });
+        const missing = () => Object.assign(new Error("The recovery helper is not installed. Extract the full Job Tracker ZIP and run scripts/install-research-helper.cmd once, then reconnect."), { code: "RESEARCH_HELPER_MISSING" });
         if (typeof nativeMessaging !== "function") throw missing();
         let result;
         try {
@@ -284,7 +284,7 @@
     }
     async function authRequest(route, body) {
       let value;
-      try { value = await request(route, body); }
+      try { value = await request(route, body, route === "/auth/login" ? { timeoutMs: 75000 } : undefined); }
       catch (error) {
         if (error.status === 404) throw Object.assign(new Error("The research worker needs the sign-in update. Reconnect after updating the worker."), { code: "RESEARCH_AUTH_UPDATE_REQUIRED" });
         if (error.retryableResearch) error.message = "Research is offline. Click Sign in with ChatGPT to reconnect and sign in.";
@@ -403,7 +403,7 @@
       }
       return { stage: "application-verification", reason: "Skipped: no verified apply link or email.", code: "APPLICATION_EVIDENCE_INVALID" };
     }
-    async function start(job, { profile = "", tabId = null } = {}) {
+    async function start(job, { profile = "", tabId = null, collectionRunId } = {}) {
       const roleSkipReason = JobCapturePolicy.roleSkipReason(job);
       if (roleSkipReason) return { status: "skipped", reason: roleSkipReason };
       const generation = recoveryGeneration;
@@ -437,7 +437,7 @@
         if (existing) return { existing, result: { status: "researching", ...(existing.state === "requesting" ? { queued: true } : {}), requestId: existing.requestId, replayed: true, profile: existing.profile, profileRouting: existing.profileRouting } };
         if (records.filter((entry) => !entry.terminal).length >= 100) throw new Error("Too many jobs are being researched. Wait for the current jobs to finish.");
         const record = { requestId: cryptoImpl.randomUUID(), identity, job: capturedJob, model: settings.selectedModel, reasoningEffort: settings.selectedReasoningEffort,
-          profile: selection?.profile ?? (routing ? "" : profile), tabId,
+          profile: selection?.profile ?? (routing ? "" : profile), tabId, ...(collectionRunId ? { collectionRunId } : {}),
           ...(routing ? { profileRouting: routing } : {}), ...(selection ? { profileSelection: selection } : {}),
           sheetUrl: state.sheetUrl, createdAt: Date.now(), state: "requesting" };
         const active = records.filter((entry) => !entry.terminal || entry.saveClaim);
@@ -475,6 +475,7 @@
       try {
         freezeAcceptedSettings(record, await request("", submission(record)));
         if (generation !== recoveryGeneration) return { status: "skipped", reason: cancelled().message };
+        record.submittedToStandalone = true;
         record.state = "researching";
         await write(records);
       } catch (error) {
@@ -590,6 +591,7 @@
               if (recoveryOutage) throw recoveryOutage;
               if (record.state === "requesting") {
                 freezeAcceptedSettings(record, await request("", submission(record)));
+                record.submittedToStandalone = true;
                 record.state = "researching";
               }
               response = await request(`/${encodeURIComponent(record.requestId)}`);
@@ -601,6 +603,13 @@
               await notSaved(record, { stage: "research", status: "pending", reason: error.message, error, willRetry: true });
               break;
             }
+            if (error.status === 404 && record.state === "researching" && !record.submittedToStandalone &&
+                !record.saveClaim && !record.saveResearch) {
+              record.state = "requesting";
+              await notSaved(record, { stage: "research", status: "pending",
+                reason: "Queued for the standalone research service after the tracker update.", willRetry: true });
+              continue;
+            }
             if (error.status === 404 || error.status === 409) {
               if (record.saveClaim) await cancelSaveClaim(record, records);
               record.terminal = true; record.state = "failed";
@@ -609,6 +618,7 @@
             continue;
           }
           if (recoveryAtStart !== recoveryGeneration) return;
+          record.submittedToStandalone = true;
           freezeAcceptedSettings(record, response);
           if (!["completed", "failed"].includes(response.state)) {
             if (response.error) await notSaved(record, { stage: "research", status: "pending", reason: response.error, research: response, willRetry: true });

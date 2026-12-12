@@ -19,6 +19,25 @@ function profileChoice(profileId, reason = "Closest documented work history to t
   const profile = profileFacts.find(value => value.profileId === profileId);
   return { profileId, profileRevision: profile?.revision ?? null, reason, evidenceFactIds: profile ? ["work:0"] : [] };
 }
+test("pending old-service research is replayed once on the standalone service with its frozen settings", async () => {
+  const old = harness({ acceptedSettings: { model: "gpt-test", reasoningEffort: "high" } });
+  await old.client.start(job);
+  const record = old.stored.jobTrackerResearchV1[0];
+  delete record.submittedToStandalone;
+  const requestId = record.requestId;
+  const migrated = harness({ stored: clone(old.stored), getStatus: 404 });
+  await migrated.client.poll();
+  assert.equal(migrated.stored.jobTrackerResearchV1[0].state, "requesting");
+  await migrated.client.poll();
+  const attempts = migrated.calls.filter(call => call.options.method === "POST");
+  assert.equal(attempts.length, 1);
+  const replay = JSON.parse(attempts[0].options.body);
+  assert.equal(replay.requestId, requestId);
+  assert.equal(replay.model, record.model || undefined);
+  assert.equal(replay.reasoningEffort, record.reasoningEffort || undefined);
+  assert.equal(migrated.stored.jobTrackerResearchV1[0].state, "failed");
+});
+
 function legacyProfileRouting(record) {
   record.profileRouting = { version: 1, region: "us", profiles: { kevin: "kevin", jagjeet: "jagjeet" } };
   record.job.profileRoutingVersion = 1;
@@ -29,7 +48,7 @@ function harness({ stored = {}, saveError = null, failPostOnce = false, networkE
   catalog = modelCatalog, catalogError = null, nativeMessaging, acceptedSettings = {}, postReply = null, reportError = null, afterSaveError = null,
   authState = { state: "signed_out" }, signInReply = null, authHttpStatus = 200, beforeAuthLogin = null, workerService = null,
   destination = "https://docs.google.com/spreadsheets/d/aaa/edit#gid=1", coordinator = null, saveImpl = null,
-  profiles = ["kevin", "jagjeet", "miles-m-lacy", "jose-ibero-2page", "michal-stefanow-2page"], profileCandidates = null, getResponse = null, clock = null } = {}) {
+  profiles = ["kevin", "jagjeet", "miles-m-lacy", "jose-ibero-2page", "michal-stefanow-2page"], profileCandidates = null, getResponse = null, getStatus = 200, clock = null } = {}) {
   const calls = [], saves = [], outcomes = [], remembered = [], alarmCalls = [], reports = [];
   let researchWrites = 0;
   let state = { configured: true, sheetUrl: destination };
@@ -53,7 +72,7 @@ function harness({ stored = {}, saveError = null, failPostOnce = false, networkE
   const fetchImpl = async (url, options) => {
     calls.push({ url, options: { ...options, signal: undefined } });
     if (networkError) throw networkError;
-    if (url === "http://127.0.0.1:8787/") return { ok: true, json: async () => clone(workerService) };
+    if (url === "http://127.0.0.1:8789/") return { ok: true, json: async () => clone(workerService) };
     if (url.endsWith("/auth") || url.endsWith("/auth/login")) {
       if (url.endsWith("/auth/login") && beforeAuthLogin) await beforeAuthLogin();
       return { ok: authHttpStatus < 400, status: authHttpStatus,
@@ -76,7 +95,7 @@ function harness({ stored = {}, saveError = null, failPostOnce = false, networkE
       } };
       return { ok: true, json: async () => ({ state: "researching", ...acceptedSettings }) };
     }
-    return { ok: true, json: async () => clone(getResponse ? await getResponse(url, options) : response) };
+    return { ok: getStatus < 400, status: getStatus, json: async () => clone(getResponse ? await getResponse(url, options) : response) };
   };
   const sheetClient = { async getStatus() { if (beforeStatus) await beforeStatus(); return clone(state); }, async getOptions() { return { profiles: clone(profiles) }; },
     async getProfileCandidates() { return clone(profileCandidates ?? { candidates: profileFacts.filter(candidate => profiles.includes(candidate.profileId)), unavailable: [] }); },
@@ -457,7 +476,7 @@ test("model options use the signed-in session catalog and labels with the saved 
   assert.equal(options.defaultModel, "session-model-alpha");
   assert.equal(options.selectedModel, "session-model-beta");
   assert.equal(h.calls.length, 1);
-  assert.equal(h.calls[0].url, "http://127.0.0.1:8787/job-research/models");
+  assert.equal(h.calls[0].url, "http://127.0.0.1:8789/job-research/models");
   assert.equal(h.calls[0].options.method, "GET");
   assert.equal(h.calls[0].options.headers["X-Job-Tracker-Extension"], "stable-id");
   assert.match(h.calls[0].options.headers["X-Job-Tracker-Client"], /^[a-f0-9]{64}$/u);
@@ -479,7 +498,7 @@ test("UI recovery sends only the fixed start action and shares concurrent startu
 test("missing or failed recovery reports setup/conflict errors without changing queued captures", async () => {
   const missing = harness();
   await assert.rejects(missing.client.startWorker(), error => error.code === "RESEARCH_HELPER_MISSING");
-  const h = harness({ networkError: new Error("offline"), nativeMessaging: async () => ({ ok: false, error: { code: "RESEARCH_PORT_CONFLICT", message: "Another service occupies port 8787." } }) });
+  const h = harness({ networkError: new Error("offline"), nativeMessaging: async () => ({ ok: false, error: { code: "RESEARCH_PORT_CONFLICT", message: "Another service occupies port 8789." } }) });
   await h.client.start(job);
   const queued = clone(h.stored.jobTrackerResearchV1);
   await assert.rejects(h.client.startWorker(), error => error.code === "RESEARCH_PORT_CONFLICT");
@@ -488,9 +507,9 @@ test("missing or failed recovery reports setup/conflict errors without changing 
 
 test("a healthy worker reconnects without an installed or working native starter", async () => {
   for (const nativeMessaging of [undefined, async () => { throw new Error("Native host has exited."); }]) {
-    const h = harness({ nativeMessaging, workerService: { name: "resume-template-gated-builder", tools: ["complete_job_capture"] } });
+    const h = harness({ nativeMessaging, workerService: { name: "linkedin-job-tracker-research", tools: ["complete_job_capture"] } });
     assert.deepEqual(clone(await h.client.startWorker()), { status: "ready", alreadyRunning: true });
-    const probe = h.calls.find(call => call.url === "http://127.0.0.1:8787/");
+    const probe = h.calls.find(call => call.url === "http://127.0.0.1:8789/");
     assert.equal(probe.options.redirect, "error");
     assert.equal(probe.options.cache, "no-store");
     assert.equal(probe.options.headers, undefined);
@@ -500,7 +519,7 @@ test("a healthy worker reconnects without an installed or working native starter
 
 test("an unrelated service cannot bypass missing native recovery", async () => {
   for (const workerService of [{ name: "other-service", tools: ["complete_job_capture"] },
-    { name: "resume-template-gated-builder", tools: [] }, null]) {
+    { name: "linkedin-job-tracker-research", tools: [] }, null]) {
     const h = harness({ workerService });
     await assert.rejects(h.client.startWorker(), error => error.code === "RESEARCH_HELPER_MISSING");
   }
@@ -508,11 +527,11 @@ test("an unrelated service cannot bypass missing native recovery", async () => {
 
 test("a native disconnect after successful startup is confirmed through the actual service", async () => {
   const h = harness({ nativeMessaging: async () => {
-    h.setWorkerService({ name: "resume-template-gated-builder", tools: ["complete_job_capture"] });
+    h.setWorkerService({ name: "linkedin-job-tracker-research", tools: ["complete_job_capture"] });
     throw new Error("Native host has exited.");
   } });
   assert.deepEqual(clone(await h.client.startWorker()), { status: "ready", alreadyRunning: true });
-  assert.equal(h.calls.filter(call => call.url === "http://127.0.0.1:8787/").length, 2);
+  assert.equal(h.calls.filter(call => call.url === "http://127.0.0.1:8789/").length, 2);
 });
 
 test("failed native startup can be retried after repair", async () => {
@@ -809,7 +828,7 @@ test("terminal research failures only reopen for an explicit same-request storag
     assert.equal(h.saves.length, 0); assert.equal(h.reports.length, 0);
     assert.equal(h.calls.length, 1, "ordinary terminal history is probed at most once per cooldown");
     assert.equal(h.calls[0].options.method, "GET");
-    assert.equal(h.calls[0].url, `http://127.0.0.1:8787/job-research/${original.requestId}`);
+    assert.equal(h.calls[0].url, `http://127.0.0.1:8789/job-research/${original.requestId}`);
     assert.equal(h.calls[0].options.headers["X-Job-Tracker-Client"], first.stored.jobTrackerResearchClientV1);
     assert.equal(h.alarmCalls.at(-1).options.periodInMinutes, 5, "eligible terminal history waits for a later worker repair");
   }
@@ -1009,7 +1028,7 @@ test("research persists first, sends only public job fields, then writes verifie
   const h = harness();
   const started = await h.client.start(job, { profile: "Candidate", tabId: 42 });
   assert.equal(started.status, "researching"); assert.equal(h.saves.length, 0);
-  assert.equal(h.calls[0].url, "http://127.0.0.1:8787/job-research");
+  assert.equal(h.calls[0].url, "http://127.0.0.1:8789/job-research");
   const body = JSON.parse(h.calls[0].options.body);
   assert.equal(body.job.privateKey, undefined); assert.equal(body.job.profile, undefined);
   assert.equal(h.calls[0].options.redirect, "error");
@@ -1305,7 +1324,7 @@ test("Hybrid with no fully remote offer starts a session and waits for its MCP d
       const record = first.stored.jobTrackerResearchV1[0];
       record.state = pendingState;
       const reloaded = harness({ stored: first.stored });
-      reloaded.setResponse({ state: "completed", completedAt: new Date().toISOString(), result: { ...result, fullyRemote: true, remoteEvidence: invalid.description } });
+      reloaded.setResponse({ state: "completed", completedAt: new Date().toISOString(), result: { ...result, fullyRemote: true, remoteEvidence: "This role allows all work to be done from home." } });
       await reloaded.client.poll();
       assert.equal(reloaded.calls.length, pendingState === "requesting" ? 2 : 1); assert.equal(reloaded.saves.length, 0);
       assert.equal(reloaded.stored.jobTrackerResearchV1[0].state, "skipped");

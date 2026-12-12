@@ -1,6 +1,7 @@
 const assert = require("node:assert/strict");
 const test = require("node:test");
 const policy = require("../src/capture-policy.js");
+const workerPolicy = require("../research-worker/lib/capture-policy.cjs");
 const duties = "Develop and maintain software services and automated tests.";
 const role = { eligible: true, category: "software-development", evidence: duties };
 const job = { company: "Mews", title: "Product Builder - Fintech", description: `${duties} This role offers fully remote work. Apply by email to hiring@mews.com.`,
@@ -186,7 +187,7 @@ test("Hybrid and On-site require a quote from this JD before any application rou
     assert.equal(policy.needsResearch(target), true);
     assert.equal(policy.verifiedJob(target, result), null);
     assert.equal(policy.verifiedJob(target, { ...result, fullyRemote: true, remoteEvidence: "Invented fully remote text" }), null);
-    assert.equal(policy.verifiedJob(target, { ...result, fullyRemote: true, remoteEvidence: "Apply by email to hiring@mews.com." }), null);
+    assert.equal(policy.verifiedJob(target, { ...result, fullyRemote: false, remoteEvidence: "This role offers fully remote work." }), null);
     const saved = policy.verifiedJob(target, { ...result, fullyRemote: true, remoteEvidence: "This role offers fully remote work." });
     assert.match(saved.info, /Fully remote confirmed/);
   }
@@ -194,43 +195,39 @@ test("Hybrid and On-site require a quote from this JD before any application rou
   assert.ok(policy.verifiedJob({ ...job, workplaceType: "hybrid", isEasyApply: false }, { ...result, application: undefined, fullyRemote: true, remoteEvidence: "This role offers fully remote work." }));
 });
 
-test("nonremote labels with no explicit fully remote offer are rejected even with a valid application route", () => {
+test("explicit conflicts in the description block a fully remote research decision", () => {
   const descriptions = [
-    "Hybrid role with flexible hours. Apply by email to hiring@mews.com.",
-    "You can work from home two days a week.",
-    "We are a remote-first company with flexible working.",
+    "This role is hybrid. Apply by email to hiring@mews.com.",
     "This is not a fully remote role.",
     "Fully remote work is not available for this position.",
-    "This role may become fully remote in future.",
-    "A fully remote arrangement is possible only after probation.",
-    "We provide equipment for fully remote employees.",
     "This role is fully remote. You must attend the office two days per week.",
     "This role is fully remote. Work in the office 2 days per week.",
-    "This role is fully remote. Office attendance is required.",
-    ""
+    "This role is fully remote. Office attendance is required."
   ];
   for (const workplaceType of ["hybrid", "on-site", "unknown", "Hybrid", undefined]) {
     for (const description of descriptions) {
       const target = { ...job, workplaceType, description };
-      assert.ok(policy.remoteSkipReason(target), `${workplaceType}: ${description}`);
       assert.equal(policy.verifiedJob(target, { ...result, fullyRemote: true, remoteEvidence: description }), null);
     }
   }
 });
 
-test("explicit fully remote offers allow the remote check without accepting remote-first or partial home working", () => {
+test("grounded fully remote assessments can use the posting's own wording", () => {
   for (const description of [
     "This role is fully remote.", "Location: 100% remote within the UK.",
     "This position is completely remote.", "Work from anywhere in the UK.",
     "This is a remote-only role.", "Full-time remote work is available for this position.",
     "This role is fully remote. No mandatory office attendance.",
-    "This role is fully remote. Office attendance is optional."
+    "This role is fully remote. Office attendance is optional.",
+    "The applicant may work remotely 100% from any U.S. state",
+    "All duties are performed from a home office anywhere in the United States."
   ]) {
     const target = { ...job, workplaceType: "hybrid", description: `${duties} ${description}` };
-    assert.equal(policy.remoteSkipReason(target), "", description);
-    assert.ok(policy.verifiedJob(target, { ...result, fullyRemote: true, remoteEvidence: description }), description);
+    for (const verifier of [policy, workerPolicy]) {
+      assert.ok(verifier.verifiedJob(target, { ...result, fullyRemote: true, remoteEvidence: description }), description);
+      assert.equal(verifier.verifiedJob(target, { ...result, fullyRemote: true, remoteEvidence: "A paraphrase that does not occur in the posting." }), null);
+    }
   }
-  assert.equal(policy.remoteSkipReason({ ...job, workplaceType: "remote", description: "A job description." }), "");
 });
 
 test("unknown workplace labels accept clear work-mode titles using the complete captured title as evidence", () => {
@@ -242,7 +239,6 @@ test("unknown workplace labels accept clear work-mode titles using the complete 
     for (const workplaceType of ["unknown", "", undefined]) {
       const target = { ...job, title, workplaceType, description: duties, isEasyApply: false };
       const findings = { ...result, title, application: undefined, fullyRemote: true, remoteEvidence: title };
-      assert.equal(policy.remoteSkipReason(target), "", `${workplaceType}: ${title}`);
       assert.equal(policy.remoteEvidenceSource(target, title), "title");
       assert.equal(policy.verifiedRemote(target, findings), true);
       const saved = policy.verifiedJob(target, findings);

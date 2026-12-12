@@ -10,7 +10,7 @@ const item = (id, extra = {}) => ({ id: String(id), company: `Company ${id}`, ti
 function fixture(t, pages, { modern = false, nextLoads = true, lazy = null, covered = false, restoredVisited = [], renderDelay = 0, holdCapture = false,
   standaloneTitle = false, dismissRemovesCard = false, reportError = false, holdReport = false, detailTransition = null, detailRenderDelay = 450,
   dismissCancelsDetails = false, lazyDescriptionDelay = null, publicDescription = null, holdPublicDescription = false,
-  locks = collectionLocks(), runId = "authorized-run" } = {}) {
+  locks = collectionLocks(), runId = "authorized-run", initialJob = null } = {}) {
   const dom = new JSDOM("<html><body><div class='jobs-search-results-list' style='overflow-y:auto'><ul></ul><nav class='jobs-search-pagination'></nav></div><div class='jobs-details'></div></body></html>", { url: SEARCH, runScripts: "outside-only", pretendToBeVisual: true });
   t.after(() => dom.window.close());
   const window = dom.window, document = window.document;
@@ -106,7 +106,8 @@ function fixture(t, pages, { modern = false, nextLoads = true, lazy = null, cove
         card.setAttribute("aria-disabled", "true"); card.style.opacity = "0.5";
         const hint = document.createElement("span"); hint.textContent = "We won’t recommend this job anymore."; card.append(hint);
         if (dismissRemovesCard) card.remove();
-      }); card.append(button);
+      });
+      if (!job.dismissed || !job.dismissalNoticeOnly) card.append(button);
       card.addEventListener("click", (event) => {
         if (event.target.closest("button")) return;
         event.preventDefault(); selections.push({ id: job.id, time, target: event.target.tagName });
@@ -126,7 +127,8 @@ function fixture(t, pages, { modern = false, nextLoads = true, lazy = null, cove
     });
   }
   if (renderDelay) window.setTimeout(render, renderDelay); else render();
-  details(item(999));
+  if (initialJob) window.history.replaceState({}, "", `${SEARCH}&currentJobId=${initialJob.id}`);
+  details(initialJob || item(999));
   window.chrome = { runtime: {
     onMessage: { addListener(listener) { listeners.push(listener); } },
     async sendMessage(message) {
@@ -153,8 +155,9 @@ function fixture(t, pages, { modern = false, nextLoads = true, lazy = null, cove
       }
       if (message.type === "KAI_TRACKER_RUN_STATE") return { ok: true, result: { state: structuredClone(state) } };
       if (message.type === "KAI_TRACKER_RUN_WAIT") return new Promise((resolve) => {
+        const senderSearchKey = window.JobCapturePolicy.sourceSearchKey(window.location.href);
         timers.set(++timerId, { at: time + message.milliseconds,
-          callback: () => resolve({ ok: true, result: { stopped: state?.id !== message.runId } }) });
+          callback: () => resolve({ ok: true, result: { stopped: state?.id !== message.runId || state.searchKey !== senderSearchKey } }) });
       });
       if (message.type === "KAI_TRACKER_RUN_CHECKPOINT") { const stopped = state?.id !== message.runId; if (!stopped) state = structuredClone(message.state); return { ok: true, result: { stopped } }; }
       if (message.type === "KAI_TRACKER_RUN_END") { if (state?.id === message.runId) state = null; return { ok: true, result: { stopped: true } }; }
@@ -168,7 +171,7 @@ function fixture(t, pages, { modern = false, nextLoads = true, lazy = null, cove
       throw new Error(`Unexpected message: ${message.type}`);
     }
   } };
-  for (const file of ["scraper.js", "job-collector.js", "content.js"]) window.eval(fs.readFileSync(path.join(root, "src", file), "utf8"));
+  for (const file of ["capture-policy.js", "scraper.js", "job-collector.js", "content.js"]) window.eval(fs.readFileSync(path.join(root, "src", file), "utf8"));
   return { document, window, captures, selections, dismissals, nextClicks, messages, listeners, timers, notices, leases, detailRenders, detailReveals,
     releaseCapture() { releaseCapture(); },
     releaseReport() { releaseReport(); },
@@ -201,7 +204,59 @@ function changeDetailHeader(document, job) {
 const identicalBigId = { company: "BigID", title: "Senior Software Engineer", easy: true,
   description: "Design and build production data services, maintain automated tests, and improve service reliability. ".repeat(2) };
 
+test("LinkedIn continues collecting when a card changes only the search route and selection parameters", async t => {
+  const h = fixture(t, [[item(1), item(2)]], { modern: true, detailTransition(job, { window, renderDetails }) {
+    window.history.replaceState({}, "", `/jobs/search?keywords=developer&currentJobId=${job.id}&alternateChannel=search&isJobSearch=false`);
+    renderDetails(job);
+  } });
+  await h.advance(100_000);
+  assert.deepEqual(h.captures.map(({ job }) => job.jobId), ["1", "2"]);
+});
+
+test("LinkedIn waits for semantic search to restore the keyword after selecting a card", async t => {
+  const h = fixture(t, [[item(1), item(2)]], { modern: true, detailTransition(job, { window, renderDetails }) {
+    const url = `/jobs/search-results/?origin=SEMANTIC_SEARCH_LANDING_PAGE&currentJobId=${job.id}`;
+    window.history.replaceState({}, "", url);
+    renderDetails(job);
+    window.setTimeout(() => window.history.replaceState({}, "", `${url}&keywords=developer`), 750);
+  } });
+  await h.advance(100_000);
+  assert.deepEqual(h.captures.map(({ job }) => job.jobId), ["1", "2"]);
+  assert.match(h.notices.at(-1).text, /last results page/u);
+});
+
+for (const [description, nextParams] of [
+  ["the keyword stays missing", null],
+  ["a different keyword appears", { keywords: "designer" }],
+  ["a filter changes", { f_WT: "2" }],
+  ["the URL points to a different card while the keyword is missing", { currentJobId: "999" }]
+]) test(`LinkedIn stops collecting when ${description} during a semantic search transition`, async t => {
+  const h = fixture(t, [[item(1), item(2)]], { modern: true, detailTransition(job, { window, renderDetails }) {
+    const url = new URL(`/jobs/search-results/?origin=SEMANTIC_SEARCH_LANDING_PAGE&currentJobId=${job.id}`, SEARCH);
+    window.history.replaceState({}, "", url);
+    renderDetails(job);
+    if (nextParams) window.setTimeout(() => {
+      for (const [key, value] of Object.entries(nextParams)) url.searchParams.set(key, value);
+      window.history.replaceState({}, "", url);
+    }, 750);
+  } });
+  await h.advance(8_000);
+  assert.deepEqual(h.selections.map(({ id }) => id), ["1"]);
+  assert.equal(h.captures.length, 0);
+  assert.match(h.notices.at(-1).text, /The search changed/u);
+});
+
 const beaconCardTitle = 'Senior Authentication / Identity Security Engineer';
+test("LinkedIn uses the entire pipe-separated role and company in the tab title", async t => {
+  const title = "Senior Software Engineer - Platform InfraSec | US | Remote";
+  const company = "Grafana Labs | Engineering";
+  const h = fixture(t, [[item(1, { title, company })]], { detailTransition(job, { renderDetails }) {
+    renderDetails({ ...job, id: "999" });
+  } });
+  await h.advance(100_000);
+  assert.deepEqual(h.captures.map(({ job }) => [job.jobId, job.title, job.company]), [["1", title, company]]);
+});
+
 const beaconDetailTitle = 'Remote-Sr Authentication / Identity Security Engineer';
 for (const fallback of [false, true]) test(`a verified LinkedIn job accepts the observed Senior/Remote-Sr title variation (public fallback: ${fallback})`, async (t) => {
   const job = item(4480735630, { company: 'Beacon Hill', title: beaconCardTitle, ...(fallback ? { description: '' } : {}) });
@@ -227,9 +282,13 @@ for (const changed of [{ company: 'Another employer' }, { title: 'Remote-Sr Fron
     context.renderDetails(current.id === job.id ? { ...current, title: beaconDetailTitle, ...changed } : current);
   } });
   await h.advance(220000);
-  assert.deepEqual(h.captures.map(capture => capture.job.jobId), ['2']);
+  assert.deepEqual(h.captures.map(capture => capture.job.jobId), []);
   const report = h.messages.find(message => message.type === 'KAI_TRACKER_NOT_SAVED' && message.job.jobId === job.id);
   assert.equal(report.reasonCode, 'DETAILS_NOT_CONFIRMED');
+  assert.equal(report.job.documentTitle, `${changed.title || beaconDetailTitle} | ${changed.company || job.company} | LinkedIn`);
+  assert.deepEqual(h.selections.map(selection => selection.id), [job.id]);
+  assert.match(h.notices.at(-1).text, /Stopped at Beacon Hill.*tab title/su);
+  assert.match(h.document.querySelector('[data-job-tracker-collection]').textContent, /Stopped at Beacon Hill/u);
   const diagnostic = JSON.parse(report.job.descriptionDiagnostics);
   assert.equal(diagnostic.scrapedTitle, changed.title || beaconDetailTitle);
   assert.equal(diagnostic.scrapedCompany, changed.company || job.company);
@@ -237,13 +296,23 @@ for (const changed of [{ company: 'Another employer' }, { title: 'Remote-Sr Fron
   assert.equal(h.messages.some(message => message.type === 'KAI_TRACKER_DESCRIPTION'), false);
 });
 
+test("collecting an already-open LinkedIn posting does not require its description to change", async t => {
+  const aquia = item(4499700663, { company: "Aquia", title: "Senior Data Engineer" });
+  const h = fixture(t, [[aquia, item(2)]], { modern: true, standaloneTitle: true, initialJob: aquia,
+    detailTransition(job, { renderDetails }) { if (job.id !== aquia.id) renderDetails(job); } });
+  await h.advance(100_000);
+  assert.deepEqual(h.captures.map(({ job }) => job.jobId), [aquia.id, "2"]);
+  assert.equal(h.messages.some(message => message.type === "KAI_TRACKER_DESCRIPTION"), false);
+  assert.match(h.notices.at(-1).text, /last results page/u);
+});
+
 test("an unchanged previous description is never captured under a different job ID even after a new DOM render", async (t) => {
   const h = fixture(t, [[item(101, identicalBigId), item(102, { ...identicalBigId, company: "BIGID", title: "SENIOR SOFTWARE ENGINEER" }), item(103)]],
     { modern: true, standaloneTitle: true, dismissRemovesCard: true });
   await h.advance(300_000);
-  assert.deepEqual(h.captures.map(entry => entry.job.jobId), ["101", "103"]);
+  assert.deepEqual(h.captures.map(entry => entry.job.jobId), ["101"]);
   assert.equal(h.captures[0].job.jobIdSource, "card");
-  assert.deepEqual(h.dismissals, ["101", "102", "103"]);
+  assert.deepEqual(h.dismissals, ["101"]);
   const report = h.messages.find(message => message.type === "KAI_TRACKER_NOT_SAVED");
   assert.equal(report?.job.jobId, "102");
   assert.equal(report?.reasonCode, "DETAILS_NOT_CONFIRMED");
@@ -324,7 +393,7 @@ test("a delayed failure report cannot dismiss a card after Escape stops collecti
   assert.match(h.notices.at(-1).text, /stopped/);
 });
 
-test("unreadable selected descriptions report bounded layout diagnostics and continue to the next job", async (t) => {
+test("unreadable selected descriptions report bounded layout diagnostics and stop collection", async (t) => {
   const h = fixture(t, [[item(1, { description: "" }), item(2)]]);
   await h.advance(180000);
   const report = h.messages.find(message => message.type === "KAI_TRACKER_NOT_SAVED");
@@ -336,7 +405,8 @@ test("unreadable selected descriptions report bounded layout diagnostics and con
   assert.match(report.job.verificationReason, /description did not finish loading within 90 seconds/u);
   assert.ok(diagnostics.root);
   assert.equal(report.job.description, undefined);
-  assert.deepEqual(h.captures.map(entry => entry.job.jobId), ["2"]);
+  assert.deepEqual(h.captures.map(entry => entry.job.jobId), []);
+  assert.deepEqual(h.selections.map(entry => entry.id), ["1"]);
 });
 
 test("hidden LinkedIn About skeletons use an exact public description and continue collecting", async (t) => {
@@ -358,7 +428,7 @@ for (const wrong of [{ responseJobId: "777" }, { company: "Unrelated Company" },
   { sourceUrl: "https://www.linkedin.com/jobs/view/777/" }]) test(`public fallback cannot authorize mismatched ${Object.keys(wrong)[0]}`, async (t) => {
   const h = fixture(t, [[item(1, { description: "" }), item(2)]], { publicDescription: { description: "Build the software for the selected role.", ...wrong } });
   await h.advance(180000);
-  assert.deepEqual(h.captures.map(entry => entry.job.jobId), ["2"]);
+  assert.deepEqual(h.captures.map(entry => entry.job.jobId), []);
   assert.equal(h.messages.filter(message => message.type === "KAI_TRACKER_DESCRIPTION").length, 2, "pre-write description attempts remain bounded");
   const report = h.messages.find(message => message.type === "KAI_TRACKER_NOT_SAVED");
   assert.equal(report?.job.jobId, "1");
@@ -392,7 +462,7 @@ test("a public selector marker alone cannot authorize a different job's unchange
     return { ...job, selectorsUsed: { ...job.selectorsUsed, description: "verified-public-job-page" } };
   } };
   await h.advance(300000);
-  assert.deepEqual(h.captures.map(entry => entry.job.jobId), ["101", "103"]);
+  assert.deepEqual(h.captures.map(entry => entry.job.jobId), ["101"]);
   const report = h.messages.find(message => message.type === "KAI_TRACKER_NOT_SAVED");
   assert.match(report.job.verificationReason, /previous job's description/u);
   assert.doesNotMatch(report.job.verificationReason, /description did not (?:become ready|finish loading)/u);
@@ -499,6 +569,18 @@ test("the SunBrowser standalone-title layout saves the selected job once after i
     assert.match(h.notices.at(-1).text, /last results page/);
   }
 });
+
+test("LinkedIn skips an already dismissed card even when the dismissal notice has no Undo button", async t => {
+  const h = fixture(t, [[item(1, { company: "SoTalent", title: "Data Engineer", dismissed: true, dismissalNoticeOnly: true }), item(2)]],
+    { modern: true });
+  await h.advance(100_000);
+  assert.deepEqual(h.selections.map(({ id }) => id), ["2"]);
+  assert.deepEqual(h.captures.map(({ job }) => job.jobId), ["2"]);
+  assert.deepEqual(h.dismissals, ["2"]);
+  assert.equal(h.messages.some(message => message.type === "KAI_TRACKER_NOT_SAVED" && message.job.jobId === "1"), false);
+  assert.match(h.notices.at(-1).text, /last results page/u);
+});
+
 test("lazy-loaded cards are collected before choosing Next, and a stopped run does not replay restored attempts", async (t) => {
   const h = fixture(t, [[item(1)], [item(3)]], { lazy: item(2), restoredVisited: ["1"] });
   await h.advance(600_000); assert.deepEqual(h.captures.map((entry) => entry.job.jobId), ["2", "3"]);
@@ -518,11 +600,11 @@ test("a failed Next transition or a covered card stops without selecting or savi
   const h = fixture(t, [[item(1)], [item(2)]], { nextLoads: false });
   await h.advance(600_000); assert.deepEqual(h.captures.map((entry) => entry.job.jobId), ["1"]); assert.deepEqual(h.nextClicks, [0]);
   assert.match(h.notices.at(-1).text, /next page did not load/); assert.equal(h.notices.at(-1).tone, "warning");
-  assert.equal(h.document.querySelector("[data-collection-notice]"), null);
+  assert.match(h.document.querySelector("[data-collection-notice]").textContent, /next page did not load/);
   const k = fixture(t, [[item(3)]], { covered: true }); await k.advance(600_000);
   assert.equal(k.captures.length, 0); assert.equal(k.selections.length, 0);
   assert.match(k.notices.at(-1).text, /covered/); assert.equal(k.notices.at(-1).tone, "warning");
-  assert.equal(k.document.querySelector("[data-collection-notice]"), null);
+  assert.match(k.document.querySelector("[data-collection-notice]").textContent, /covered/);
 });
 test("a resumed run waits for delayed result hydration and Escape cancels that wait", async (t) => {
   const h = fixture(t, [[item(1)]], { renderDelay: 2500 }); await h.advance(2000);

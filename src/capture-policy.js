@@ -102,7 +102,8 @@
       const site = sourceSite(url.href);
       if (site === "linkedin") {
         if (!/^\/jobs\/search(?:-results)?\/?$/u.test(url.pathname)) return "";
-        for (const name of ["currentJobId", "start", "eBP", "refId", "trackingId", "origin", "lipi"]) url.searchParams.delete(name);
+        url.pathname = "/jobs/search-results/";
+        for (const name of ["currentJobId", "start", "eBP", "refId", "trackingId", "origin", "lipi", "alternateChannel", "isJobSearch"]) url.searchParams.delete(name);
       } else if (site === "jobright") {
         url.hostname = "jobright.ai";
         url.pathname = "/jobs/recommend";
@@ -150,7 +151,6 @@
     // Missing or unfamiliar labels still require a verified evidence quote.
     return key(job?.workplaceType) !== "remote";
   }
-  const FULLY_REMOTE = /\b(?:fully|completely|entirely|exclusively|permanently)\s*[-–—]?\s*remote\b|\b100\s*%\s*[-–—]?\s*remote\b|\bremote[- ]only\b|\b(?:work|working)\s+from\s+anywhere\b|\bfull[- ]time\s+remote\b|\bremote\s+(?:on\s+)?a\s+full[- ]time\s+basis\b/iu;
   function requiredOfficeAttendance(description) {
     return String(description ?? "").split(/\n|(?<=[.!?])\s+/u).some((line) => {
       // Remove explicit optional/negated attendance statements before looking
@@ -159,24 +159,6 @@
         .replace(/\b(?:no|without)\s+(?:(?:mandatory|required|regular|any)\s+)*(?:office|on[- ]site|in[- ]person)\s+(?:attendance|work|presence|visits?)\b/gu, "")
         .replace(/\b(?:office|on[- ]site|in[- ]person)\s+(?:attendance|work|presence|visits?)\s+(?:is\s+|are\s+)?(?:not\s+required|optional)\b/gu, "");
       return /\b(?:must|required|mandatory|expected|need(?:s)?\s+to|have\s+to)\b.{0,80}\b(?:office|on[- ]site|onsite|in[- ]person)\b|\b(?:office|on[- ]site|onsite|in[- ]person)\s+(?:attendance|work|presence|visits?)\b.{0,40}\b(?:required|mandatory|expected)\b|\b(?:office|on[- ]site|onsite)\b.{0,40}\b(?:\d+|one|two|three|four|five|once|twice)\s+(?:days?|times?)\s+(?:a|per|each|every)\s+(?:week|month)\b|\b(?:\d+|one|two|three|four|five)\s+days?\b.{0,30}\b(?:in\s+(?:the\s+)?office|on[- ]site|onsite)\b/iu.test(value);
-    });
-  }
-  function hasFullyRemoteOffer(description) {
-    if (requiredOfficeAttendance(description)) return false;
-    return String(description ?? "").split(/\n|(?<=[.!?])\s+/u).some((line) => {
-      const value = key(line);
-      const match = FULLY_REMOTE.exec(value);
-      if (!match) return false;
-      const before = value.slice(0, match.index);
-      const after = value.slice(match.index + match[0].length);
-      if (/\b(?:not|never|cannot|can't|isn't|aren't|won't|may|might|could|potentially|possibly|eventually|future)\b.{0,60}$/iu.test(before) ||
-        /\bno\s+(?:option\s+for\s+)?$/iu.test(before) ||
-        /^.{0,30}\b(?:unavailable|not\s+(?:available|possible|offered|supported|permitted|allowed)|only\s+(?:after|if)|in\s+(?:the\s+)?future)\b/iu.test(after)) return false;
-      // Benefits for other employees and future/conditional arrangements do
-      // not establish a fully remote option for the captured role.
-      if (/\b(?:equipment|allowance|stipend|benefits?)\b.{0,40}\bfor\b.{0,40}\bremote\b|\b(?:other|some)\s+(?:roles?|employees?)\b|\bremote\s+(?:employees|colleagues|staff|workers)\b/iu.test(value) ||
-        /\b(?:may|might|could|potentially|possibly|eventually|future|subject\s+to\s+approval)\b/iu.test(value)) return false;
-      return true;
     });
   }
   function titleOffersRemoteWork(title) {
@@ -198,41 +180,31 @@
     }
     return offered;
   }
-  function titleRemoteConflictsWithDescription(description) {
+  function remoteConflictsWithDescription(description) {
     const value = key(description).replace(/[–—]/gu, "-");
     const workModeText = value.replace(/\bremote[- ]+(?:desktop|sensing|sensors?|access|control|monitoring|management|devices?|operations?|support|assistance|equipment)\b/giu, "[remote technology]");
     // These phrases deny a remote arrangement, rather than merely mentioning
     // remote technology or saying that office attendance is not required.
     if (/\b(?:not|never|no|non)[- ]*(?:(?:a|an|the)\s+)?(?:(?:fully|completely|entirely)\s+|100\s*%\s*)?remote\b|\bremote\s+(?:work|working|arrangements?|options?)\s+(?:(?:is|are)\s+)?(?:unavailable|unsupported|not\s+(?:available|offered|permitted|allowed|possible))\b/iu.test(workModeText)) return true;
-    // Explicit modes for this position override a contradictory title suffix.
+    // Explicit modes for this position can contradict a fully remote decision.
     // References to hybrid cloud systems or other employees' workplaces do not.
     if (/\b(?:this|the|our)\s+(?:role|position|job)\s+(?:is|will\s+be)\s+(?:(?:a|an|primarily|strictly|entirely)\s+)*(?:hybrid|on[- ]?site|in[- ]office|office[- ]based|in[- ]person)\b|\b(?:this|it)\s+(?:is|will\s+be)\s+(?:(?:a|an|primarily|strictly|entirely)\s+)*(?:hybrid|on[- ]?site|in[- ]office|office[- ]based|in[- ]person)\s+(?:role|position|job)\b|\b(?:workplace|work[- ]mode|work[- ]arrangement|location)\s*:\s*(?:hybrid|on[- ]?site|in[- ]office|office[- ]based|in[- ]person)\b/iu.test(value)) return true;
     return false;
   }
-  function unknownTitleRemoteOffer(job) {
-    const workplace = key(job?.workplaceType);
-    if (workplace && workplace !== "unknown") return false;
-    const description = job?.description ?? job?.jobDescription;
-    if (requiredOfficeAttendance(description) || titleRemoteConflictsWithDescription(description)) return false;
-    return titleOffersRemoteWork(job?.title ?? job?.jobTitle);
-  }
   function remoteEvidenceSource(job, evidence) {
     const quote = text(evidence);
-    if (quote.length < 8) return "";
+    if (quote.length < 8 || quote.length > 2000) return "";
     const description = job?.description ?? job?.jobDescription;
-    if (hasFullyRemoteOffer(description) && hasFullyRemoteOffer(quote) && key(description).includes(key(quote))) return "description";
-    // The full captured title preserves the role/work-mode context. A generic
-    // Remote substring is insufficient callback evidence for this fallback.
-    if (unknownTitleRemoteOffer(job) && key(quote) === key(job?.title ?? job?.jobTitle)) return "title";
+    if (requiredOfficeAttendance(description) || remoteConflictsWithDescription(description)) return "";
+    // Research interprets the arrangement. Verify its quote against the captured posting.
+    if (key(description).includes(key(quote))) return "description";
+    const workplace = key(job?.workplaceType);
+    const title = job?.title ?? job?.jobTitle;
+    if ((!workplace || workplace === "unknown") && key(quote) === key(title) && titleOffersRemoteWork(title)) return "title";
     return "";
   }
   function verifiedRemote(job, result) {
     return !needsRemoteCheck(job) || (result?.fullyRemote === true && !!remoteEvidenceSource(job, result.remoteEvidence));
-  }
-  function remoteSkipReason(job) {
-    return needsRemoteCheck(job) && !hasFullyRemoteOffer(job?.description ?? job?.jobDescription) && !unknownTitleRemoteOffer(job)
-      ? "Fully remote work without required office attendance was not established by the description or an eligible unknown-label job title. Nothing was added."
-      : "";
   }
   function needsResearch(job) { return !roleSkipReason(job); }
   function validEmail(value) {
@@ -300,7 +272,7 @@
     if (!output.applyUrl && job.isEasyApply === true) output.applyUrl = job.sourceUrl || "";
     return output;
   }
-  const api = Object.freeze({ text, key, ROLE_CATEGORIES, roleSkipReason, verifiedRole, linkedInUrl, portalUrl, sourceSite, supportedJobPage, jobIdFromUrl, validJobId, sourceSearchKey, publicUrl, needsRemoteCheck, hasFullyRemoteOffer, titleOffersRemoteWork, remoteEvidenceSource, verifiedRemote, remoteSkipReason, needsResearch, validEmail, verifiedJob });
+  const api = Object.freeze({ text, key, ROLE_CATEGORIES, roleSkipReason, verifiedRole, linkedInUrl, portalUrl, sourceSite, supportedJobPage, jobIdFromUrl, validJobId, sourceSearchKey, publicUrl, needsRemoteCheck, titleOffersRemoteWork, remoteEvidenceSource, verifiedRemote, needsResearch, validEmail, verifiedJob });
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   else root.JobCapturePolicy = api;
 })(typeof globalThis === "undefined" ? this : globalThis);

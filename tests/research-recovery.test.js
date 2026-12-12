@@ -52,10 +52,13 @@ test("installed native launcher survives removal of the original application run
   const workerRoot = path.join(temporary, "worker");
   const installRoot = path.join(temporary, "installed helper");
   await fs.mkdir(path.dirname(originalRuntime), { recursive: true });
-  await fs.mkdir(workerRoot);
+  const sourceWorker = path.resolve(__dirname, "../research-worker");
+  await fs.cp(sourceWorker, workerRoot, { recursive: true, filter: entry => path.basename(entry) !== "node_modules" });
   try { await fs.link(process.execPath, originalRuntime); }
   catch { await fs.copyFile(process.execPath, originalRuntime); }
-  await Promise.all(["server.js", "job-research.js"].map(name => fs.writeFile(path.join(workerRoot, name), "")));
+  const npmBin = path.join(path.dirname(originalRuntime), "node_modules", "npm", "bin");
+  await fs.mkdir(npmBin, { recursive: true });
+  await fs.writeFile(path.join(npmBin, "npm-cli.js"), 'require("node:fs").writeFileSync("dependency-install-test", process.argv.slice(2).join(" "));');
   const powershell = path.join(process.env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
   const installer = path.resolve(__dirname, "../scripts/install-research-helper.ps1");
   const args = ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", installer,
@@ -65,6 +68,8 @@ test("installed native launcher survives removal of the original application run
   assert.notEqual(configuration.nodeExecutable, originalRuntime);
   assert.equal(path.relative(installRoot, configuration.nodeExecutable).startsWith(`runtime${path.sep}`), true);
   assert.equal((await fs.stat(configuration.nodeExecutable)).size, (await fs.stat(originalRuntime)).size);
+  assert.equal(await fs.readFile(path.join(configuration.workerRoot, "dependency-install-test"), "utf8"), "ci --omit=dev --ignore-scripts --no-audit --no-fund");
+  assert.equal(path.relative(installRoot, configuration.workerRoot).startsWith(`workers${path.sep}`), true);
   // Reinstalling the same runtime is safe while its owned executable exists.
   await promisify(execFile)(powershell, args, { windowsHide: true, timeout: 15000 });
   assert.equal(JSON.parse(await fs.readFile(path.join(installRoot, "config.json"), "utf8")).nodeExecutable, configuration.nodeExecutable);

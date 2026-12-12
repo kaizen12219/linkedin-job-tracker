@@ -7,7 +7,8 @@
       const url = new URL(value);
       if (url.protocol !== "https:" || !(url.hostname === "linkedin.com" || url.hostname.endsWith(".linkedin.com")) ||
         !/^\/jobs\/search(?:-results)?\/?$/u.test(url.pathname)) return "";
-      for (const name of ["currentJobId", "start", "eBP", "refId", "trackingId", "origin", "lipi"]) url.searchParams.delete(name);
+      url.pathname = "/jobs/search-results/";
+      for (const name of ["currentJobId", "start", "eBP", "refId", "trackingId", "origin", "lipi", "alternateChannel", "isJobSearch"]) url.searchParams.delete(name);
       url.hash = "";
       url.searchParams.sort();
       return url.href;
@@ -76,7 +77,9 @@
     }
     async function pause(run, milliseconds) {
       const deadline = now() + milliseconds;
-      while (check(run)) {
+      while (active(run)) {
+        if (adapter.settleSearch && adapter.searchKey() !== run.state.searchKey) await adapter.settleSearch(run.state.searchKey);
+        if (!check(run)) return false;
         const remaining = deadline - now();
         if (remaining <= 0) return true;
         // Worker waits avoid hidden-page timer throttling. Each request stays
@@ -160,6 +163,12 @@
       try { await adapter.notSaved(record, { code, reason, ...(job ? { job } : {}) }, run.state.id); }
       catch { /* Reporting must not stop collection or retry a capture. */ }
     }
+    async function reportFailure(run, record, code, reason, job) {
+      await notSaved(run, record, code, reason, job);
+      if (adapter.stopOnFailure && active(run) && !adapter.policySkipped?.(record)) {
+        throw new Error(`Stopped at ${record.company} — ${record.title}. ${reason}`);
+      }
+    }
     async function skipUnavailableBeforeSelection(run, record, error) {
       if (error?.code !== "JOBRIGHT_PRESELECTION_UNAVAILABLE") return false;
       // Only this adapter-owned pre-click outcome can continue. Navigation,
@@ -172,7 +181,7 @@
     async function collect(run, record) {
       if (!await adapter.allowed(record) || !check(run) || !adapter.activeCard(record)) {
         run.state.counts.skipped++;
-        await notSaved(run, record, "CARD_UNAVAILABLE", "The attempted job card is unavailable or was filtered before capture.");
+        await reportFailure(run, record, "CARD_UNAVAILABLE", "The attempted job card is unavailable or was filtered before capture.");
         return;
       }
       if (!await pause(run, actionDelay())) return;
@@ -182,7 +191,7 @@
         await notSaved(run, record, "CARD_UNAVAILABLE", error.message); throw error;
       }
       if (!await pause(run, actionDelay())) return;
-      if (!adapter.activeCard(record)) { await notSaved(run, record, "CARD_UNAVAILABLE", "The attempted job card became unavailable before selection."); return; }
+      if (!adapter.activeCard(record)) { await reportFailure(run, record, "CARD_UNAVAILABLE", "The attempted job card became unavailable before selection."); return; }
       let previous;
       try { previous = adapter.scrape(); } catch { /* A previous unreadable panel cannot stop the new selection. */ }
       const jobDeadline = now() + 180_000;
@@ -191,6 +200,7 @@
         if (await skipUnavailableBeforeSelection(run, record, error)) return;
         await notSaved(run, record, "CARD_UNAVAILABLE", error.message); throw error;
       }
+      if (adapter.settleSearch && !await pause(run, 0)) return;
       let job, reviewedJob, recovered = false, ready = false, reviewLimitReached = false;
       const diagnostics = { attempts: 0, lastRequestedMs: null, lastElapsedMs: null, detailsBecameUnavailable: false,
         changedFields: new Set(), lastValues: null, lastReviewFailure: "" };
@@ -236,7 +246,7 @@
         }
         if (!await adapter.allowed(record) || !check(run)) {
           run.state.counts.skipped++;
-          await notSaved(run, record, "CARD_UNAVAILABLE", "The attempted job card became unavailable or was filtered during review.", reviewedJob);
+          await reportFailure(run, record, "CARD_UNAVAILABLE", "The attempted job card became unavailable or was filtered during review.", reviewedJob);
           return;
         }
         if (now() >= jobDeadline) break;
@@ -257,7 +267,7 @@
         const reason = failure === "The selected job's description is not readable yet." && !reviewLimitReached && now() < jobDeadline
           ? "The selected job description did not finish loading within 90 seconds (90-second readiness window)."
           : (failure || "The selected job details could not be verified.") + limit;
-        await notSaved(run, record, "DETAILS_NOT_CONFIRMED", reviewFailureReason(reason, diagnostics, reviewLimitReached || now() >= jobDeadline), reviewedJob);
+        await reportFailure(run, record, "DETAILS_NOT_CONFIRMED", reviewFailureReason(reason, diagnostics, reviewLimitReached || now() >= jobDeadline), reviewedJob);
         return;
       }
       adapter.status(`Saving ${job.company}…`, run.state);

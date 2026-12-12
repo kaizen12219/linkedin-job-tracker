@@ -79,8 +79,9 @@ function harness(cards, options = {}) {
   }
   vm.runInNewContext(CONTENT, {
     Date: class extends Date { static now() { return time; } },
+    URL,
     document,
-    window: { innerWidth: 1000, innerHeight: 800, location: { href: "https://www.linkedin.com/jobs/search/" },
+    window: { innerWidth: 1000, innerHeight: 800, location: { href: options.href || "https://www.linkedin.com/jobs/search/" },
       ...(options.collector ? { LinkedInJobCollector: options.collector } : {}),
       ...(options.scrape ? { LinkedInJobScraper: { scrape: options.scrape, ...(options.identityTitle ? { identityTitle: options.identityTitle } : {}) } } : {}) },
     MutationObserver: class { observe() {} },
@@ -164,6 +165,19 @@ test("manual LinkedIn capture accepts only the narrow same-job Senior/Remote-Sr 
   assert.equal(captures[0].job.jobId, '4480735630');
   assert.equal(captures[0].job.title, 'Remote-Sr Authentication / Identity Security Engineer');
   assert.equal(target.title, 'Senior Authentication / Identity Security Engineer');
+});
+
+test("manual selection accepts unchanged details for an already-open posting with a confirmed ID", async () => {
+  const target = card("Aquia", "4499700663"); target.title = "Senior Data Engineer";
+  const details = { jobId: "4499700663", jobIdSource: "details", company: "Aquia", title: target.title,
+    description: "Build and maintain reliable production data services and automation." };
+  const app = harness([target], { href: "https://www.linkedin.com/jobs/search/?currentJobId=4499700663", scrape: () => details });
+  app.document.title = "Senior Data Engineer | Aquia | LinkedIn";
+  app.states.delete("Aquia");
+  app.click(target, { isTrusted: true });
+  await app.advance(1500);
+  const captures = app.messages.filter(message => message.type === "KAI_TRACKER_CAPTURE");
+  assert.deepEqual(captures.map(message => message.job.jobId), ["4499700663"]);
 });
 
 test("manual selection waits for changed description text even if the header and body DOM render first", async () => {

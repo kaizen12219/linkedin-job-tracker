@@ -5,7 +5,7 @@ const net = require("node:net");
 const { execFile } = require("node:child_process");
 const { promisify } = require("node:util");
 const ORIGIN = "chrome-extension://lomiekljcjnlhfpklnjmmhomknfigofn/";
-const ENDPOINT = "http://127.0.0.1:8787/";
+const ENDPOINT = "http://127.0.0.1:8789/";
 const MAX_MESSAGE = 4096;
 const failure = (code, message) => Object.assign(new Error(message), { code });
 const execute = promisify(execFile);
@@ -31,7 +31,7 @@ async function readMessage(input) {
 }
 function portOpen() {
   return new Promise(resolve => {
-    const socket = net.connect({ host: "127.0.0.1", port: 8787 });
+    const socket = net.connect({ host: "127.0.0.1", port: 8789 });
     let done = false;
     const finish = value => { if (!done) { done = true; socket.destroy(); resolve(value); } };
     socket.once("connect", () => finish(true)); socket.once("error", () => finish(false));
@@ -42,7 +42,7 @@ async function probeService() {
   try {
     const response = await fetch(ENDPOINT, { redirect: "error", signal: AbortSignal.timeout(1500) });
     const service = await response.json();
-    return response.ok && service.name === "resume-template-gated-builder" && Array.isArray(service.tools) &&
+    return response.ok && service.name === "linkedin-job-tracker-research" && Array.isArray(service.tools) &&
       service.tools.includes("complete_job_capture") ? "ready" : "conflict";
   } catch { return await portOpen() ? "conflict" : "stopped"; }
 }
@@ -56,7 +56,7 @@ async function launchWorker() {
 function createController(config, { probe = probeService, launch = launchWorker } = {}) {
   async function check() {
     const state = await probe();
-    if (state === "conflict") throw failure("RESEARCH_PORT_CONFLICT", "Port 8787 is occupied or unresponsive. Close the service using it, then try reconnecting.");
+    if (state === "conflict") throw failure("RESEARCH_PORT_CONFLICT", "Port 8789 is occupied or unresponsive. Close the service using it, then try reconnecting.");
     return { ok: true, status: state, alreadyRunning: state === "ready" };
   }
   async function start() {
@@ -66,7 +66,7 @@ function createController(config, { probe = probeService, launch = launchWorker 
       throw failure("RESEARCH_HELPER_SETUP", "Reinstall the research recovery helper.");
     }
     try { await Promise.all([config.nodeExecutable, path.join(config.workerRoot, "server.js"), path.join(config.workerRoot, "job-research.js")].map(file => fs.access(file))); }
-    catch { throw failure("RESEARCH_FILES_MISSING", "Research files are missing. Reinstall the recovery helper using the current ApplicantAlly package."); }
+    catch { throw failure("RESEARCH_FILES_MISSING", "Research files are missing. Reinstall the recovery helper using the current Job Tracker package."); }
     // Windows serializes starts with a per-user named mutex. Abandoned mutexes
     // are released by the OS, including after a crash or reboot.
     let result;

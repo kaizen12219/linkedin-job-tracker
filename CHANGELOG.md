@@ -1,5 +1,34 @@
 # Changelog
 
+## 0.12.6 — 2026-12-13
+
+- Collect an already-open LinkedIn job without requiring its description to change when the posting ID, title, and company confirm it is the same listing.
+
+## 0.12.5 — 2026-12-11
+
+- Continue LinkedIn collection past already dismissed cards when LinkedIn shows a dismissal notice without an Undo button.
+
+## 0.12.4 — 2026-12-11
+
+- Use the research session’s interpretation of fully remote work when the workplace label needs verification. Check its quote against the captured posting, and continue rejecting explicit conflicts such as required office attendance.
+
+## 0.12.3 — 2026-12-10
+
+- Keep LinkedIn collection running when selecting a job briefly removes the search keyword from the URL. Wait for the original search to return before continuing.
+
+## 0.12.2 — 2026-12-09
+
+- Match LinkedIn browser titles when the role or company contains pipe separators, and include the actual tab title in timeout reports.
+- Stop LinkedIn collection at the first processing failure and keep its error and selected card visible.
+
+## 0.12.1 — 2026-12-07
+
+- Keep LinkedIn collection running when selecting a job changes only the search route or attribution parameters. Accept the selected card’s posting link during an active search.
+
+## 0.12.0 — 2026-12-07
+
+- Bundle a standalone research service with the extension. The installer sets it up independently of ApplicantAlly and the popup opens Codex browser sign-in through it. Jobs and enabled profiles still use the selected ApplicantAlly data folder.
+
 ## 0.11.2 — 2026-12-07
 
 - Confirm LinkedIn card loads by matching the tab title to the selected role and company, then wait for the new description. Use the selected card’s posting link for capture.

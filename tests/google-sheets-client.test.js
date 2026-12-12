@@ -150,13 +150,13 @@ test("manifest keeps its identity and bounds background connections to LinkedIn 
   assert.ok(manifest.content_scripts[0].js.indexOf("src/job-collector.js") < manifest.content_scripts[0].js.indexOf("src/content.js"));
   assert.equal(Object.hasOwn(manifest, "optional_host_permissions"), false);
   assert.equal(manifest.host_permissions.some(value => value.includes("googleapis.com")), false);
-  assert.deepEqual(manifest.host_permissions.filter((value) => value.startsWith("http:")), ["http://127.0.0.1:8787/*"]);
+  assert.deepEqual(manifest.host_permissions.filter((value) => value.startsWith("http:")), ["http://127.0.0.1:8789/*"]);
   assert.equal(manifest.host_permissions.some((value) => /localhost|ngrok|\*:\/\//u.test(value)), false);
   assert.doesNotMatch(manifest.content_security_policy.extension_pages, /googleapis\.com/);
 
-  assert.match(manifest.content_security_policy.extension_pages, /http:\/\/127\.0\.0\.1:8787/);
+  assert.match(manifest.content_security_policy.extension_pages, /http:\/\/127\.0\.0\.1:8789/);
   const connections = manifest.content_security_policy.extension_pages.split("connect-src ")[1].split(";")[0].trim().split(/\s+/u);
-  assert.deepEqual(connections, ["http://127.0.0.1:8787", "https://www.linkedin.com", "https://linkedin.com"]);
+  assert.deepEqual(connections, ["http://127.0.0.1:8789", "https://www.linkedin.com", "https://linkedin.com"]);
   assert.doesNotMatch(SOURCE + BACKGROUND, /WebSocket|\/api\/tracker|tracker-pair|ngrok/iu);
   assert.equal(fs.existsSync(path.join(ROOT, "src/kai-flow-client.js")), false);
   assert.equal(fs.existsSync(path.join(ROOT, "src/tracker-security.js")), false);

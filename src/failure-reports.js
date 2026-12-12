@@ -13,11 +13,11 @@
     'profileRoutingVersion', 'eligible', 'category', 'evidence', 'role', 'experience', 'minimumYears', 'scope',
     'fullyRemote', 'remoteEvidence', 'application', 'emails', 'email', 'address', 'source', 'sourceType',
     'route', 'active', 'applicationsOpen', 'free', 'descriptionEvidence', 'sourceEvidence', 'sourceQuote', 'kind',
-    'detailAvailability', 'applicationsAvailable', 'jobIdSource', 'rejectedCallbacks', 'verificationReason', 'trackerVersion', 'descriptionDiagnostics']);
+    'detailAvailability', 'applicationsAvailable', 'jobIdSource', 'rejectedCallbacks', 'verificationReason', 'trackerVersion', 'descriptionDiagnostics', 'documentTitle']);
   const jobKeys = ['company', 'title', 'description', 'jobTitle', 'jobDescription', 'sourceUrl', 'applyUrl', 'jobId',
     'isEasyApply', 'workplaceType', 'posterName', 'applicationsClosed', 'applicationsAvailable', 'detailAvailability', 'jobIdSource',
-    'selectedRegion', 'selectedRegionSource', 'profileRoutingVersion', 'verificationReason', 'trackerVersion', 'descriptionDiagnostics'];
-  const detailMetadataLimits = { verificationReason: 2000, trackerVersion: 64, descriptionDiagnostics: 6000 };
+    'selectedRegion', 'selectedRegionSource', 'profileRoutingVersion', 'verificationReason', 'trackerVersion', 'descriptionDiagnostics', 'documentTitle'];
+  const detailMetadataLimits = { verificationReason: 2000, trackerVersion: 64, descriptionDiagnostics: 6000, documentTitle: 1000 };
   function cleanText(value) {
     return String(value).replace(/\b[a-f0-9]{64}\b/giu, '[redacted]')
       .replace(/\bsk-(?:proj-|svcacct-)?[a-z0-9_-]{12,}\b/giu, '[redacted]')

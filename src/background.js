@@ -4,8 +4,17 @@ const sheetClient = KaiLocalStoreClient.create();
 const failureReports = JobFailureReports.create({ sheetClient });
 const bannedCompanies = KaiFlowBannedCompanies.create();
 const researchClient = JobResearchClient.create({ sheetClient, bannedCompanies,
-  onNotSaved: async (record, details) => logNotSaved(record.job, { ...details, requestId: record.requestId,
-    sheetUrl: record.sheetUrl, model: record.model, reasoningEffort: record.reasoningEffort, profile: record.profile }),
+  onNotSaved: async (record, details) => {
+    const report = await logNotSaved(record.job, { ...details, requestId: record.requestId,
+      sheetUrl: record.sheetUrl, model: record.model, reasoningEffort: record.reasoningEffort, profile: record.profile });
+    if (record.collectionRunId && JobCapturePolicy.sourceSite(record.job.sourceUrl) === "linkedin" &&
+        ["failed", "save-unconfirmed"].includes(details.status) &&
+        !["BANNED_COMPANY", "DUPLICATE_COMPANY"].includes(details.error?.code)) {
+      runOptionalUIEffect(() => stopActiveCollection(record.tabId, { runId: record.collectionRunId,
+        reason: `Stopped at ${record.job.company} — ${record.job.title}. ${details.reason}` }));
+    }
+    return report;
+  },
   onProfileSelected: (record, selection) => {
     runOptionalUIEffect(() => chrome.runtime.sendMessage({ type: "KAI_TRACKER_PROFILE_SELECTED", jobId: record.job.jobId, sourceUrl: record.job.sourceUrl,
       company: record.job.company, title: record.job.title, description: record.job.description, ...selection }));
@@ -391,9 +400,13 @@ async function handleTrackerMessage(message, sender = {}) {
     const claimed = await withCollectionState(async (state, save) => {
       if (!collectionMatches(state, sender, message.runId)) throw Object.assign(new Error("Job collection stopped. Nothing was added."), { code: "TRACKER_RUN_STOPPED" });
       const jobId = String(message.job?.jobId || "");
+      // The selected card supplies a permalink. The active sender and run
+      // above still bind the capture to the committed search.
+      const cardPermalink = message.job?.jobIdSource === "card" &&
+        message.job.sourceUrl === `https://www.linkedin.com/jobs/view/${jobId}/`;
       if (!JobCapturePolicy.validJobId(jobId, message.job.sourceUrl) || message.job.jobIdSource === "query" ||
         (state.filterKey && message.job.searchContextKey !== state.filterKey) ||
-        (JobCapturePolicy.sourceSite(message.job.sourceUrl) !== "jobright" &&
+        (!cardPermalink && JobCapturePolicy.sourceSite(message.job.sourceUrl) !== "jobright" &&
           LinkedInJobCollector.searchKey(message.job.sourceUrl) !== state.searchKey)) throw new Error("The selected job could not be verified for this search.");
       if (state.visited.includes(jobId)) return false;
       // Persist before the Sheet/research request, so a reload or lost response
@@ -404,7 +417,7 @@ async function handleTrackerMessage(message, sender = {}) {
     }, sender.tab?.id);
     if (!claimed) return { status: "skipped", reason: "This job was already processed in this run." };
   }
-  const result = await captureJob(message.job, { profile, tabId: sender.tab?.id });
+  const result = await captureJob(message.job, { profile, tabId: sender.tab?.id, collectionRunId: message.runId });
   if (message.runId) await withCollectionState(async (state, save) => {
     if (!collectionMatches(state, sender, message.runId)) return;
     const field = result.status === "inserted" ? "saved" : result.status === "researching" ? "researching" : "skipped";
@@ -483,9 +496,10 @@ async function recordCollectionOutcome(state, details = {}, existingOnly = false
   const previous = recent.find(value => value.runId === state.id);
   if (existingOnly && !previous) return null;
   if (previous && !(typeof details.reason === "string" && details.reason.trim())) return previous;
-  const reason = collectionReason(details.reason);
+  const reason = previous?.outcome === "failed" && !details.outcome ? previous.reason : collectionReason(details.reason);
   const outcome = ["finished", "stopped", "failed"].includes(details.outcome) ? details.outcome :
-    /^Finished\b/u.test(reason) ? "finished" : /^(?:Stopped\b|Job collection stopped\.)/u.test(reason) ? "stopped" :
+    previous?.outcome === "failed" || /^Stopped at\b/u.test(reason) ? "failed" :
+      /^Finished\b/u.test(reason) ? "finished" : /^(?:Stopped\b|Job collection stopped\.)/u.test(reason) ? "stopped" :
       typeof details.reason === "string" && details.reason.trim() ? "failed" : "unknown";
   const record = publicCollectionOutcome({ sourceSite: JobCapturePolicy.sourceSite(state.searchKey), runId: state.id,
     endedAt: previous?.endedAt || new Date().toISOString(), outcome, reason,
@@ -568,19 +582,20 @@ async function handleCollectionMessage(message, sender) {
     return { state: publicCollection(state) };
   }, sender.tab?.id).then(async result => { await refreshCollectionBadge(); return result; });
 }
-async function stopActiveCollection(tabId) {
+async function stopActiveCollection(tabId, { runId, reason = "Stopped — collection was stopped." } = {}) {
   const previous = await withCollections(async (states, save) => {
-    const stopped = states.filter(state => tabId === undefined || state.tabId === tabId);
-    for (const state of stopped) try { await recordCollectionOutcome(state, { outcome: "stopped", reason: "Stopped — collection was stopped." }); }
+    const stopped = states.filter(state => (tabId === undefined || state.tabId === tabId) && (!runId || state.id === runId));
+    for (const state of stopped) try { await recordCollectionOutcome(state, { outcome: runId ? "failed" : "stopped", reason }); }
       catch { /* A failed diagnostic write must not keep collection running. */ }
     await save(states.filter(state => !stopped.includes(state)));
     return stopped;
   });
   await refreshCollectionBadge();
-  await Promise.allSettled(previous.map(state => chrome.tabs.sendMessage(state.tabId, { type: "KAI_TRACKER_RUN_STOP" })));
+  await Promise.allSettled(previous.map(state => chrome.tabs.sendMessage(state.tabId,
+    { type: "KAI_TRACKER_RUN_STOP", ...(runId ? { runId, reason } : {}) })));
 }
 
-async function captureJob(job, { profile = "", tabId = null } = {}) {
+async function captureJob(job, { profile = "", tabId = null, collectionRunId } = {}) {
   try {
     const reason = JobCapturePolicy.roleSkipReason(job) || (job?.applicationsClosed === true ? "Applications are closed. Nothing was added."
       : job?.applicationsAvailable === false ? "An active Apply control could not be verified. Nothing was added." : "");
@@ -591,7 +606,7 @@ async function captureJob(job, { profile = "", tabId = null } = {}) {
     if (await bannedCompanies.has(job?.company)) throw Object.assign(new Error("This company is in the tracker’s banned-company list. Nothing was added."), { code: "BANNED_COMPANY" });
     const lookup = await sheetClient.lookupDuplicate(job.company);
     if (lookup?.duplicate) throw Object.assign(new Error("This company already has a recorded job. Nothing was added."), { code: "DUPLICATE_COMPANY", details: lookup });
-    return await researchClient.start(job, { profile, tabId });
+    return await researchClient.start(job, { profile, tabId, collectionRunId });
   } catch (error) {
     if (!error.notSavedReported) await logNotSaved(job, { stage: "capture", status: ["BANNED_COMPANY", "DUPLICATE_COMPANY"].includes(error.code) ? "skipped" : "failed",
       reason: error.message, error, profile });

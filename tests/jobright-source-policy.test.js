@@ -64,7 +64,7 @@ test("Jobright homepage attribution and selected-job parameters do not change se
   assert.equal(policy.sourceSearchKey(`${detail}?customFilter=kept&from=homepage&id=`),
     "https://jobright.ai/jobs/recommend?customFilter=kept");
   assert.equal(policy.sourceSearchKey("https://www.linkedin.com/jobs/search/?from=homepage&id=123"),
-    "https://www.linkedin.com/jobs/search/?from=homepage&id=123");
+    "https://www.linkedin.com/jobs/search-results/?from=homepage&id=123");
 });
 
 test("public application routes exclude both portals and three levels of encoded or nested redirect wrappers", () => {

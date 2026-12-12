@@ -1,4 +1,4 @@
-param([string]$BuilderRoot = 'D:\rezi-builder-mcp\rezi-builder-mcp', [string]$NodePath = '', [string]$InstallRoot = '', [switch]$SkipRegistration)
+param([string]$BuilderRoot = '', [string]$NodePath = '', [string]$InstallRoot = '', [switch]$SkipRegistration)
 $ErrorActionPreference = 'Stop'
 function Get-RuntimeHash([string]$File) {
   $algorithm = [Security.Cryptography.SHA256]::Create()
@@ -7,25 +7,49 @@ function Get-RuntimeHash([string]$File) {
   finally { $stream.Dispose(); $algorithm.Dispose() }
 }
 $trackerRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
-$workerRoot = [IO.Path]::GetFullPath($BuilderRoot)
-foreach ($relative in @('server.js', 'job-research.js')) {
-  if (-not (Test-Path -LiteralPath (Join-Path $workerRoot $relative) -PathType Leaf)) { throw 'Research files are missing from the selected worker folder.' }
+if (-not $BuilderRoot) {
+  $BuilderRoot = Join-Path $trackerRoot 'research-worker'
 }
+$workerSource = [IO.Path]::GetFullPath($BuilderRoot)
+$workerFiles = @('server.js', 'job-research.js', 'package.json', 'package-lock.json', 'lib\atomic-file-store.mjs', 'lib\browser-sign-in.mjs', 'lib\capture-policy.cjs', 'lib\errors.mjs', 'lib\profile-routing.cjs', 'lib\research-retry.mjs', 'lib\tracker-desktop-dispatcher.mjs')
+foreach ($relative in $workerFiles) {
+  if (-not (Test-Path -LiteralPath (Join-Path $workerSource $relative) -PathType Leaf)) { throw 'The standalone tracker research files are missing. Extract the full extension ZIP and run this installer again.' }
+}
+$workerPackage = Get-Content -LiteralPath (Join-Path $workerSource 'package.json') -Raw | ConvertFrom-Json
+if ($workerPackage.name -ne 'linkedin-job-tracker-research') { throw 'Choose a LinkedIn Job Tracker research package.' }
 if (-not $NodePath) {
-  $bundledNode = Join-Path $env:USERPROFILE 'Documents\Workspace\WindowTop\dist\mcp\node.exe'
   $pathNode = Get-Command node -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-  $NodePath = if ($pathNode) { $pathNode.Source } elseif (Test-Path -LiteralPath $bundledNode -PathType Leaf) { $bundledNode } else { throw 'Install Node.js 20 or newer, then run research recovery setup again.' }
+  $NodePath = if ($pathNode) { $pathNode.Source } else { throw 'Install Node.js 22.12 or newer, then run research recovery setup again.' }
 }
 $nodeSource = [IO.Path]::GetFullPath($NodePath)
 if (-not (Test-Path -LiteralPath $nodeSource -PathType Leaf)) { throw 'A Node.js runtime is required for research recovery.' }
 try {
-  $nodeVersion = & $nodeSource -p 'parseInt(process.versions.node)'
-  if ($LASTEXITCODE -ne 0 -or [int]$nodeVersion -lt 20) { throw 'Unsupported Node.js version.' }
-} catch { throw 'Research recovery needs a working Node.js 20 or newer runtime.' }
+  $nodeVersion = & $nodeSource -p 'process.versions.node'
+  if ($LASTEXITCODE -ne 0 -or [version]$nodeVersion -lt [version]'22.12.0') { throw 'Unsupported Node.js version.' }
+} catch { throw 'Research recovery needs a working Node.js 22.12 or newer runtime.' }
 $hostName = 'com.applicantally.job_research'
-$hostRoot = if ($InstallRoot) { [IO.Path]::GetFullPath($InstallRoot) } else { Join-Path $env:LOCALAPPDATA 'ApplicantAlly\JobResearchRecovery' }
+$hostRoot = if ($InstallRoot) { [IO.Path]::GetFullPath($InstallRoot) } else { Join-Path $env:LOCALAPPDATA 'LinkedInJobTracker\recovery' }
 if ($SkipRegistration -and -not $InstallRoot) { throw 'Choose an isolated InstallRoot when skipping browser registration.' }
 New-Item -ItemType Directory -Path $hostRoot -Force | Out-Null
+$packageHash = Get-RuntimeHash (Join-Path $workerSource 'package-lock.json')
+$releaseHashes = $workerFiles | ForEach-Object { Get-RuntimeHash (Join-Path $workerSource $_) }
+$workerDigest = [Security.Cryptography.SHA256]::Create()
+try { $workerRevision = ([BitConverter]::ToString($workerDigest.ComputeHash([Text.Encoding]::UTF8.GetBytes(($releaseHashes -join ':'))))).Replace('-', '').ToLowerInvariant() }
+finally { $workerDigest.Dispose() }
+$workerRoot = Join-Path $hostRoot (Join-Path 'workers' $workerRevision)
+$dependenciesStamp = Join-Path $workerRoot '.dependencies-installed'
+if (-not (Test-Path -LiteralPath $dependenciesStamp -PathType Leaf)) {
+  $npmCli = Join-Path (Split-Path -Parent $nodeSource) 'node_modules\npm\bin\npm-cli.js'
+  if (-not (Test-Path -LiteralPath $npmCli -PathType Leaf)) { throw 'Install the standard Node.js distribution with npm, then rerun research recovery setup.' }
+  New-Item -ItemType Directory -Path (Join-Path $workerRoot 'lib') -Force | Out-Null
+  foreach ($relative in $workerFiles) { Copy-Item -LiteralPath (Join-Path $workerSource $relative) -Destination (Join-Path $workerRoot $relative) -Force }
+  Push-Location -LiteralPath $workerRoot
+  try {
+    & $nodeSource $npmCli ci --omit=dev --ignore-scripts --no-audit --no-fund
+    if ($LASTEXITCODE -ne 0) { throw 'The standalone research dependencies could not be installed.' }
+  } finally { Pop-Location }
+  [IO.File]::WriteAllText($dependenciesStamp, $packageHash)
+}
 # Own the runtime instead of depending on an app/cache path that an update can
 # remove. Content-addressed folders keep an active worker's executable intact
 # when a later installation selects a different Node.js version.

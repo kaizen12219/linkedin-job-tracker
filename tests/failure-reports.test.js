@@ -124,6 +124,7 @@ test('explicit whitelist omits private data and redacts tokens from errors, prom
 
 test('capture verification reports retain the actual readiness reason and tracker version', async () => {
   const f = fixture(), captured = { ...job(), verificationReason: 'The rendered metadata identifies another job while the selected card is unmounted.', trackerVersion: '0.8.6',
+    documentTitle: 'Platform Engineer | US | Remote | Grafana Labs | LinkedIn',
     descriptionDiagnostics: JSON.stringify({ root: { tag: 'DIV', ariaBusy: 'true' }, readySource: 'about-section-not-ready' }) };
   await f.create().record(captured, { stage: 'capture', status: 'failed', reason: 'Selected job details could not be confirmed.',
     error: { code: 'DETAILS_NOT_CONFIRMED', message: 'Selected job details could not be confirmed.' } });
@@ -131,6 +132,7 @@ test('capture verification reports retain the actual readiness reason and tracke
   assert.equal(report.job.verificationReason, captured.verificationReason);
   assert.equal(report.job.trackerVersion, '0.8.6');
   assert.equal(report.job.descriptionDiagnostics, captured.descriptionDiagnostics);
+  assert.equal(report.job.documentTitle, captured.documentTitle);
   assert.equal(report.error.code, 'DETAILS_NOT_CONFIRMED');
   assert.equal(report.stage, 'capture');
 });

@@ -403,15 +403,16 @@ test("LinkedIn accepts the same document's current selected job when its sender 
   }
 });
 
-test("LinkedIn collection retains its search binding while a stale sender ID is verified against the live selected job", async () => {
+test("LinkedIn collection accepts the selected card permalink across equivalent search URLs", async () => {
   const previousUrl = "https://www.linkedin.com/jobs/search-results/?currentJobId=122&keywords=developer";
-  const currentUrl = "https://www.linkedin.com/jobs/search-results/?currentJobId=123&keywords=developer";
+  const currentUrl = "https://www.linkedin.com/jobs/search?currentJobId=123&keywords=developer&alternateChannel=search";
   const tab = { id: 9, url: previousUrl };
   const h = harness({ tabStates: { 9: { url: currentUrl, documentId: "same-linkedin-document" } } });
   await settle(); await h.context.toggleJobCollection(tab);
   const run = collection(h);
   assert.ok(run);
-  const result = await h.sendRaw({ type: "KAI_TRACKER_CAPTURE", job: { ...engineeringJob, sourceUrl: currentUrl }, runId: run.id }, "linkedin", {
+  const result = await h.sendRaw({ type: "KAI_TRACKER_CAPTURE", job: { ...engineeringJob,
+    jobIdSource: "card", sourceUrl: "https://www.linkedin.com/jobs/view/123/" }, runId: run.id }, "linkedin", {
     url: previousUrl, tab, frameId: 0, documentId: "same-linkedin-document", documentLifecycle: "active"
   });
   assert.equal(result.response.ok, true);
@@ -908,6 +909,30 @@ test("automated capture claims each job durably once, including concurrent messa
   const changed = await resumed.sendRaw({ type: "KAI_TRACKER_RUN_STATE" }, "linkedin", { tab, url: tab.url + "?keywords=different" });
   assert.equal(changed.response.result.state, null); assert.equal(collection(resumed), null);
 });
+test("a terminal research failure stops only the LinkedIn run that queued it", async () => {
+  for (const replaceRun of [false, true]) {
+    const h = harness({ researchFetch: async (_url, options) => ({ ok: true, json: async () => options.method === "POST"
+      ? { state: "researching" } : { state: "failed", error: "Research did not complete." } }) });
+    const tab = { id: 42, url: "https://www.linkedin.com/jobs/search-results/" };
+    await settle();
+    await h.context.toggleJobCollection(tab);
+    const runId = collection(h).id;
+    const capture = await h.sendRaw({ type: "KAI_TRACKER_CAPTURE", job: engineeringJob, runId }, "linkedin", { tab });
+    assert.equal(capture.response.result.status, "researching");
+    if (replaceRun) {
+      await h.context.toggleJobCollection(tab);
+      await h.context.toggleJobCollection(tab);
+      assert.notEqual(collection(h).id, runId);
+    }
+    await vm.runInContext("researchClient.poll()", h.context);
+    await settle();
+    assert.equal(!!collection(h), replaceRun);
+    const failure = h.calls.find(call => call.message?.type === "KAI_TRACKER_RUN_STOP" && call.message.runId === runId);
+    if (replaceRun) assert.equal(failure, undefined);
+    else assert.match(failure.message.reason, /Stopped at .*Research did not complete\./u);
+  }
+});
+
 test("automated collection accepts successive offline research captures without falsely counting saved jobs", async () => {
   const requests = [];
   const h = harness({ researchFetch: async (_url, options) => {
@@ -944,11 +969,14 @@ test("an uncertain automatic write remains claimed after failure and cannot be r
   const queued = await h.sendRaw({ type: "KAI_TRACKER_CAPTURE", job, runId }, "linkedin", { tab });
   assert.equal(queued.response.result.status, "researching");
   await vm.runInContext("researchClient.poll()", h.context);
-  assert.equal(h.stored.jobTrackerResearchV1[0].state, "save-unconfirmed"); assert.deepEqual(collection({ sessionStored }).visited, ["123"]);
+  await settle();
+  assert.equal(h.stored.jobTrackerResearchV1[0].state, "save-unconfirmed");
+  assert.equal(collection({ sessionStored }), null);
+  assert.match(h.calls.find(call => call.message?.type === "KAI_TRACKER_RUN_STOP")?.message.reason, /Unconfirmed write/u);
   assert.equal(h.calls.filter((entry) => entry.action === "save").length, 1);
   const recovered = harness({ sessionStored, stored: h.stored }); await settle();
   const again = await recovered.sendRaw({ type: "KAI_TRACKER_CAPTURE", job, runId }, "linkedin", { tab });
-  assert.equal(again.response.result.status, "skipped"); assert.equal(recovered.calls.some((entry) => entry.action === "save"), false);
+  assert.equal(again.response.error.code, "TRACKER_RUN_STOPPED"); assert.equal(recovered.calls.some((entry) => entry.action === "save"), false);
 });
 
 test("background waits are bound to the owner and cancel immediately on the emergency shortcut from an unsupported tab", async () => {
