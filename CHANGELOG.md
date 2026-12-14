@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.12.7 — 2026-12-14
+
+- Skip clearly excluded LinkedIn job titles before opening their descriptions, so Staff listings do not stall collection on repeated description text.
+
 ## 0.12.6 — 2026-12-13
 
 - Collect an already-open LinkedIn job without requiring its description to change when the posting ID, title, and company confirm it is the same listing.

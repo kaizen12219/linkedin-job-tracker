@@ -184,6 +184,12 @@
         await reportFailure(run, record, "CARD_UNAVAILABLE", "The attempted job card is unavailable or was filtered before capture.");
         return;
       }
+      const titleSkip = adapter.titleSkipReason?.(record);
+      if (titleSkip) {
+        run.state.counts.skipped++;
+        await notSaved(run, record, "ROLE_TITLE_EXCLUDED", titleSkip);
+        return;
+      }
       if (!await pause(run, actionDelay())) return;
       try { await adapter.reveal(record); }
       catch (error) {

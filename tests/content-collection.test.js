@@ -164,6 +164,7 @@ function fixture(t, pages, { modern = false, nextLoads = true, lazy = null, cove
       if (message.type === "KAI_TRACKER_CAPTURE") {
         captures.push({ job: structuredClone(message.job), time, runId: message.runId });
         if (holdCapture) { holdCapture = false; await new Promise((resolve) => { releaseCapture = resolve; }); }
+        if (window.JobCapturePolicy.roleSkipReason(message.job)) return { ok: true, result: { status: "skipped" } };
         if (!message.job.isEasyApply && message.job.workplaceType === "remote") tracked.add(message.job.company);
         return { ok: true, result: { status: message.job.isEasyApply || message.job.workplaceType !== "remote" ? "researching" : "inserted" } };
       }
@@ -303,6 +304,21 @@ test("collecting an already-open LinkedIn posting does not require its descripti
   await h.advance(100_000);
   assert.deepEqual(h.captures.map(({ job }) => job.jobId), [aquia.id, "2"]);
   assert.equal(h.messages.some(message => message.type === "KAI_TRACKER_DESCRIPTION"), false);
+  assert.match(h.notices.at(-1).text, /last results page/u);
+});
+
+test("LinkedIn skips both Square Staff postings before reading their descriptions", async t => {
+  const square = { company: "Square", title: "Staff Software Engineer, Payments Acquiring", description: identicalBigId.description };
+  const first = item(4477478651, square), second = item(4477495091, square);
+  const h = fixture(t, [[first, second, item(3)]], { modern: true, initialJob: first });
+  await h.advance(40_000);
+  assert.deepEqual(h.selections.map(({ id }) => id), ["3"]);
+  assert.deepEqual(h.captures.map(({ job }) => job.jobId), ["3"]);
+  const reports = h.messages.filter(message => message.type === "KAI_TRACKER_NOT_SAVED");
+  assert.deepEqual(reports.map(({ job, reasonCode }) => [job.jobId, reasonCode]), [
+    [first.id, "ROLE_TITLE_EXCLUDED"], [second.id, "ROLE_TITLE_EXCLUDED"]
+  ]);
+  assert.ok(reports.every(report => report.job.description === undefined));
   assert.match(h.notices.at(-1).text, /last results page/u);
 });
 

@@ -565,6 +565,27 @@ test("pre-capture report messages enforce LinkedIn sender and active run identit
   assert.equal(report.job.description, undefined); assert.equal(h.calls.some(call => call.action === "save"), false);
 });
 
+test("LinkedIn card-only title skips are checked by the worker and recorded as local policy skips", async () => {
+  const h = harness(); await settle();
+  const tab = { id: 42, url: "https://www.linkedin.com/jobs/search-results/" };
+  await h.context.toggleJobCollection(tab);
+  const message = { type: "KAI_TRACKER_NOT_SAVED", reasonCode: "ROLE_TITLE_EXCLUDED", runId: collection(h).id,
+    job: { jobId: "4477495091", company: "Square", title: "Staff Software Engineer, Payments Acquiring",
+      sourceUrl: "https://www.linkedin.com/jobs/view/4477495091/", detailAvailability: "unavailable", verificationReason: "Untrusted reason." } };
+  for (const invalid of [{ ...message, runId: undefined }, { ...message, job: { ...message.job, title: "Senior Software Engineer" } }]) {
+    assert.equal((await h.sendRaw(invalid, "linkedin", { tab })).response.ok, false);
+  }
+  assert.equal((await h.sendRaw(message, "linkedin", { tab })).response.ok, true);
+  await deliverReports(h);
+  const reports = h.calls.filter(call => call.action === "failure-report").map(call => call.report);
+  assert.equal(reports.length, 1);
+  assert.equal(reports[0].stage, "local-policy");
+  assert.equal(reports[0].status, "skipped");
+  assert.equal(reports[0].reason, "Skipped: role is above Senior level.");
+  assert.equal(reports[0].job.description, undefined);
+  assert.equal(h.calls.some(call => call.action === "save"), false);
+});
+
 test("optional report messages acknowledge durable enqueue while file delivery hangs and collection controls remain responsive", async () => {
   const h = harness({ failureReportSave: () => new Promise(() => {}) }); await settle();
   const tab = { id: 42, url: "https://www.linkedin.com/jobs/search-results/" };

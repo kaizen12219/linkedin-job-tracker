@@ -293,7 +293,7 @@
     const classification = sameJob(record) ? record.card.getAttribute("data-kai-flow-job-state") : null;
     if (classification === "banned") code = "BANNED_COMPANY";
     else if (classification === "duplicate") code = "DUPLICATE_COMPANY";
-    if (!["BANNED_COMPANY", "DUPLICATE_COMPANY", "DETAILS_NOT_CONFIRMED", "CARD_UNAVAILABLE"].includes(code)) return;
+    if (!["BANNED_COMPANY", "DUPLICATE_COMPANY", "DETAILS_NOT_CONFIRMED", "CARD_UNAVAILABLE", "ROLE_TITLE_EXCLUDED"].includes(code)) return;
     const verified = job && job.jobIdSource !== "query" && String(job.jobId) === jobId &&
       companyKey(job.company) === companyKey(record.company) && titlesMatch(job.title, record.title) && job.description?.trim();
     const cause = (typeof verificationReason === "string" ? verificationReason : code === "DETAILS_NOT_CONFIRMED" ? collectionDetailFailure(record) : "").slice(0, 2000);
@@ -794,6 +794,7 @@
       readSelectedJob,
       descriptionIsCurrent: linkedInDescriptionIsCurrent,
       stopOnFailure: true,
+      titleSkipReason: record => window.JobCapturePolicy.roleSkipReason({ title: record.title }),
       policySkipped: record => alreadyHandledCard(record) || (sameJob(record) &&
         ["banned", "duplicate"].includes(record.card.getAttribute("data-kai-flow-job-state"))),
       async notSaved(record, outcome, runId) {

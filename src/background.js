@@ -316,13 +316,17 @@ async function loadLinkedInDescription(message, sender) {
 async function handleTrackerMessage(message, sender = {}) {
   if (message.type === "KAI_TRACKER_DESCRIPTION") return loadLinkedInDescription(message, sender);
   if (message.type === "KAI_TRACKER_NOT_SAVED") {
+    const titleExcluded = message.reasonCode === "ROLE_TITLE_EXCLUDED";
+    const sourceSite = JobCapturePolicy.sourceSite(message.job?.sourceUrl);
     const reasons = { BANNED_COMPANY: "Skipped: company is in the banned-company list.",
       DUPLICATE_COMPANY: "Skipped: company already has a recorded job.",
       ALREADY_CAPTURED: "Skipped: this job was already submitted from this page.",
       DETAILS_NOT_CONFIRMED: "The selected job's full details and identity could not be confirmed.",
       CARD_UNAVAILABLE: "The attempted job card became unavailable before capture." };
-    if (!reasons[message.reasonCode] || !matchesJobSource(message.job, sender) ||
-      (message.reasonCode === "ALREADY_CAPTURED" && JobCapturePolicy.sourceSite(message.job.sourceUrl) !== "jobright")) throw new Error("The failed job snapshot is invalid.");
+    const reportedReason = titleExcluded ? JobCapturePolicy.roleSkipReason({ title: message.job?.title }) : reasons[message.reasonCode];
+    if (!reportedReason || !matchesJobSource(message.job, sender) ||
+      (titleExcluded && (sourceSite !== "linkedin" || !message.runId)) ||
+      (message.reasonCode === "ALREADY_CAPTURED" && sourceSite !== "jobright")) throw new Error("The failed job snapshot is invalid.");
     if (message.runId) await withCollectionState(state => {
       if (!collectionMatches(state, sender, message.runId)) throw Object.assign(new Error("Job collection stopped."), { code: "TRACKER_RUN_STOPPED" });
     }, sender.tab?.id);
@@ -330,8 +334,9 @@ async function handleTrackerMessage(message, sender = {}) {
     // concrete readiness cause so users do not have to inspect a hidden field.
     const cause = ["DETAILS_NOT_CONFIRMED", "CARD_UNAVAILABLE"].includes(message.reasonCode) && typeof message.job.verificationReason === "string"
       ? message.job.verificationReason.trim().slice(0, 2000) : "";
-    const reason = cause || reasons[message.reasonCode];
-    return logNotSaved(message.job, { stage: "capture", status: ["BANNED_COMPANY", "DUPLICATE_COMPANY", "ALREADY_CAPTURED"].includes(message.reasonCode) ? "skipped" : "failed",
+    const reason = cause || reportedReason;
+    const skipped = titleExcluded || ["BANNED_COMPANY", "DUPLICATE_COMPANY", "ALREADY_CAPTURED"].includes(message.reasonCode);
+    return logNotSaved(message.job, { stage: titleExcluded ? "local-policy" : "capture", status: skipped ? "skipped" : "failed",
       reason, error: { code: message.reasonCode, message: reason } });
   }
   if (message.type === "KAI_TRACKER_RUN_WAIT") return waitForCollectionRun(message, sender);
