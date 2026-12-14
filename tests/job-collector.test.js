@@ -301,7 +301,7 @@ test("a permitted title alias cannot authorize the previous job's unchanged desc
   h.adapter.titleMatches = (actual, expected) => actual === expected || (actual === 'Remote-Sr Engineer' && expected === 'Senior Engineer');
   await h.advance(300000);
   assert.deepEqual(h.captures.map(capture => capture.job.jobId), ['2']);
-  assert.match(h.reports[0].reason, /previous job/u);
+  assert.match(h.reports[0].reason, /matches the previous posting's text/u);
 });
 
 test("slow 25- and 60-second body responses wait for a changed description before review and keep collecting", async () => {
@@ -320,7 +320,7 @@ test("slow 25- and 60-second body responses wait for a changed description befor
     assert.equal(h.captures[0].job.description, target.description);
     assert.ok(h.captures[0].time >= changedAt + 500 + collector.reviewDelay(target.description, () => .5));
     assert.equal(h.reports.length, 0);
-    assert.ok(h.statuses.some(entry => entry.message.startsWith("Waiting for") && /previous job's description/.test(entry.message)));
+    assert.ok(h.statuses.some(entry => entry.message.startsWith("Waiting for") && /matches the previous posting's text/.test(entry.message)));
   }
 });
 
@@ -334,7 +334,7 @@ test("fresh replacement markers and new headers cannot authorize an unchanged pr
   assert.deepEqual(h.captures.map(entry => entry.job.jobId), ["2"]);
   assert.equal(h.reports.length, 1);
   assert.equal(h.reports[0].id, "1");
-  assert.match(h.reports[0].reason, /previous job's description/);
+  assert.match(h.reports[0].reason, /matches the previous posting's text/);
   assert.match(h.reports[0].reason, /90-second/);
   assert.equal(h.reports[0].job, undefined);
 });

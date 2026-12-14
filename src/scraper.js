@@ -38,6 +38,9 @@
       .replace(/\bSr\.?(?=\b|\s|$)/giu, "Senior").toLocaleLowerCase("en-US");
   }
 
+  const descriptionComponentInstances = new WeakMap();
+  let nextDescriptionComponentInstance = 0;
+
   function scrape(doc = document, sourceUrl = window.location.href) {
     const root = findJobDetailsRoot(doc);
     const titleResult = extractTitle(doc, root);
@@ -51,6 +54,7 @@
       title: titleResult.value,
       company: companyResult.value,
       description: descriptionResult.value,
+      ...(descriptionResult.component ? { descriptionComponent: descriptionResult.component } : {}),
       applyUrl: applyResult.value,
       ...metadata,
       selectedRegion: searchRegion.region,
@@ -243,8 +247,7 @@
 
     const heading = findHeading(root, ABOUT_HEADING_PATTERNS);
     if (heading) {
-      const value = descriptionAfterHeading(heading, root);
-      return result(value, value ? "about-heading-content" : "about-heading-not-ready", value ? 0.9 : 0);
+      return descriptionAfterHeading(heading, root);
     }
 
     for (const node of descriptionNodes(root, ['[data-testid="expandable-text-box"]',
@@ -314,6 +317,8 @@
     return LOADING_TEXT.test(cleanText(value)) ? "" : value;
   }
   function descriptionAfterHeading(heading, root) {
+    const component = heading.closest("[componentkey]");
+    const key = component?.getAttribute("componentkey");
     for (let current = heading; current && current !== root; current = current.parentElement) {
       const fragment = heading.ownerDocument.createElement("div");
       for (let sibling = current.nextElementSibling; sibling; sibling = sibling.nextElementSibling) {
@@ -322,12 +327,20 @@
         if (descriptionVisible(sibling)) fragment.append(sibling.cloneNode(true));
       }
       const value = descriptionText(fragment);
-      if (value) return value;
+      if (value) {
+        const found = result(value, "about-heading-content", 0.9);
+        if (key && component !== root && root.contains(component) && component.contains(current.parentElement) &&
+          root.matches('[data-sdui-screen*="JobDetails"]')) {
+          if (!descriptionComponentInstances.has(component)) descriptionComponentInstances.set(component, ++nextDescriptionComponentInstance);
+          found.component = { key, instance: descriptionComponentInstances.get(component) };
+        }
+        return found;
+      }
       // A named About section with no ready body must not climb out into
       // the next Premium, company, or recommendations section.
       if (current.parentElement?.matches("section, article")) break;
     }
-    return "";
+    return result("", "about-heading-not-ready", 0);
   }
 
   function descriptionTarget(doc = document) {

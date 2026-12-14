@@ -272,9 +272,10 @@
     const freshDescription = linkedInDescriptionIsCurrent(job, selection.previousJob);
     if (!freshDescription && !verifiedPublicDescription(job, record)) {
       prepareCollectionDetails(record);
-      waitForDetails("The selected LinkedIn job still shows the previous job's description."); return;
+      waitForDetails("The description matches the previous posting's text, and the selected posting's description could not be confirmed."); return;
     }
-    const stableValue = JSON.stringify([job.jobId, job.company, job.title, job.description, job.workplaceType, job.isEasyApply, job.applicationsClosed]);
+    const stableValue = JSON.stringify([job.jobId, job.company, job.title, job.description, job.descriptionComponent,
+      job.workplaceType, job.isEasyApply, job.applicationsClosed]);
     if (selection.stableValue !== stableValue) { selection.failureReason = "The selected LinkedIn details did not remain stable before capture.";
       selection.stableValue = stableValue; selection.stableAt = Date.now(); scheduleCapture(500); return; }
     if (Date.now() - selection.stableAt < 500) { scheduleCapture(500); return; }
@@ -500,9 +501,14 @@
     return titlesMatch(role, record.title) && companyKey(company) === companyKey(record.company) ? role : "";
   }
   function linkedInDescriptionIsCurrent(job, previous) {
-    return !cleanText(previous?.description) || cleanText(job.description) !== cleanText(previous.description) ||
-      (previous.selectedBeforeClick && previous.jobId === job.jobId &&
-        companyKey(previous.company) === companyKey(job.company) && titlesMatch(previous.title, job.title));
+    if (!cleanText(previous?.description) || cleanText(job.description) !== cleanText(previous.description)) return true;
+    if (previous.selectedBeforeClick && sameDescriptionIdentity(previous, job)) return true;
+    // The heading can switch before the description. With identical text,
+    // require the new posting's ID and a newly mounted, readable About component.
+    const before = previous.descriptionComponent;
+    const current = job.descriptionComponent;
+    return previous.jobIdSource === "details" && previous.jobId !== job.jobId && job.renderedPostingMatches === true &&
+      !!before && !!current && before.key !== current.key && before.instance !== current.instance;
   }
   function readPreviousLinkedInJob() {
     const job = scrapeCollectionJob();
@@ -518,7 +524,10 @@
     const job = scrapeCollectionJob(record);
     if (!job) return null;
     const jobId = String(record.captureId);
-    return { ...job, title, company: record.company, jobId, jobIdSource: "card",
+    const renderedPostingMatches = job.jobIdSource === "details" && job.jobId === jobId &&
+      new URL(window.location.href).searchParams.get("currentJobId") === jobId &&
+      companyKey(job.company) === companyKey(record.company) && titlesMatch(job.title, record.title);
+    return { ...job, title, company: record.company, jobId, jobIdSource: "card", renderedPostingMatches,
       sourceUrl: `https://www.linkedin.com/jobs/view/${jobId}/` };
   }
   function ownedRenderedDetails(record) {

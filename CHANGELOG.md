@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.12.8 — 2026-12-14
+
+- Confirm LinkedIn description loading from a newly mounted About section and the rendered posting ID, including listings with identical text. Describe unconfirmed matches without labeling the text stale.
+
 ## 0.12.7 — 2026-12-14
 
 - Skip clearly excluded LinkedIn job titles before opening their descriptions, so Staff listings do not stall collection on repeated description text.

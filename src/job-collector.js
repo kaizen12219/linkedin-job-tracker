@@ -28,7 +28,7 @@
   function create(adapter, { random = Math.random, now = () => Date.now(), schedule = setTimeout, unschedule = clearTimeout } = {}) {
     let current = null;
     const actionDelay = () => Math.round(450 + random() * 800);
-    const fingerprintFields = ["jobId", "jobIdSource", "company", "title", "description", "applyUrl", "workplaceType", "isEasyApply",
+    const fingerprintFields = ["jobId", "jobIdSource", "company", "title", "description", "descriptionComponent", "applyUrl", "workplaceType", "isEasyApply",
       "applicationsAvailable", "applicationsClosed", "posterName", "descriptionEmails"];
     const fingerprint = (job) => JSON.stringify(fingerprintFields.map(field => job[field]));
     const stabilityFailure = "The selected job's details did not remain stable long enough to verify.";
@@ -116,7 +116,7 @@
         return null;
       }
       if (!(adapter.descriptionIsCurrent || descriptionIsCurrent)(job, previous) && adapter.descriptionVerified?.(job, record) !== true) {
-        run.detailFailure = "The selected job still shows the previous job's description; waiting for its own description to load.";
+        run.detailFailure = "The description matches the previous posting's text, and the selected posting's description could not be confirmed.";
         prepareDetails(run, record);
         return null;
       }

@@ -75,10 +75,15 @@ function fixture(t, pages, { modern = false, nextLoads = true, lazy = null, cove
   function details(job) {
     document.title = `${job.title} | ${job.company} | LinkedIn`;
     const target = document.querySelector(".jobs-details");
+    if (job.descriptionComponentKey) target.setAttribute("data-sdui-screen", "com.linkedin.sdui.flagshipnav.jobs.SemanticJobDetails");
+    else target.removeAttribute("data-sdui-screen");
     const heading = standaloneTitle ? "p" : "h1";
-    target.innerHTML = `<div class='job-details-jobs-unified-top-card'><${heading}><a href='/jobs/view/${job.id}/'>${job.title}</a></${heading}><a href='/company/${job.id}/'>${job.company}</a><button>${job.workplace || "Remote"}</button><button>${job.easy ? "Easy Apply" : "Apply"}</button></div><section componentkey='JobDetails_AboutTheJob'><h2>About the job</h2><div class='jobs-description__content'><div class='jobs-box__html-content'></div></div></section>`;
-    target.querySelector(".jobs-box__html-content").setAttribute("data-testid", "expandable-text-box");
-    const body = target.querySelector(".jobs-box__html-content");
+    const apply = job.applyUrl ? `<a href='${job.applyUrl}'>Apply</a>` : `<button>${job.easy ? "Easy Apply" : "Apply"}</button>`;
+    const about = job.descriptionComponentKey
+      ? `<div componentkey='${job.descriptionComponentKey}'><div><div><h2>About the job</h2></div><div data-testid='expandable-text-box'></div></div></div>`
+      : "<section componentkey='JobDetails_AboutTheJob'><h2>About the job</h2><div class='jobs-description__content'><div class='jobs-box__html-content' data-testid='expandable-text-box'></div></div></section>";
+    target.innerHTML = `<div class='job-details-jobs-unified-top-card'><${heading}><a href='/jobs/view/${job.id}/'>${job.title}</a></${heading}><a href='/company/${job.id}/'>${job.company}</a><button>${job.workplace || "Remote"}</button>${apply}</div>${about}`;
+    const body = target.querySelector("[data-testid='expandable-text-box']");
     body.textContent = lazyDescriptionDelay === null ? job.description : "";
     pendingDescription = lazyDescriptionDelay === null ? null : { body, job, started: false };
     detailRenders.push({ id: job.id, time });
@@ -322,6 +327,52 @@ test("LinkedIn skips both Square Staff postings before reading their description
   assert.match(h.notices.at(-1).text, /last results page/u);
 });
 
+for (const [transition, shouldCapture] of [["different posting", true], ["shared application link", true], ["loading About section", true],
+  ["old About component", false], ["rekeyed old About component", false], ["wrong rendered ID", false]]) {
+  test(`LinkedIn verifies NexHealth's identical text during the ${transition} transition`, async t => {
+    const title = "Senior Software Engineer, Fullstack, Practice Engineer";
+    const listing = { company: "NexHealth", title, description: identicalBigId.description, workplace: "Hybrid" };
+    const apply = "https://www.nexhealth.com/careers/open-positions";
+    const boston = item(4477870069, { ...listing, descriptionComponentKey: "ff527eb7-f1a3-4b9f-8233-75a0c747030b",
+      applyUrl: `${apply}?gh_jid=6219644004&gh_src=a0dc4cd24us` });
+    const sf = item(4477856755, { ...listing, descriptionComponentKey: "558a6b23-0682-44dd-9110-c24bec8b7440",
+      applyUrl: transition === "shared application link" ? boston.applyUrl : `${apply}?gh_jid=6220068004&gh_src=a0dc4cd24us` });
+    const h = fixture(t, [[boston, sf]], { modern: true, standaloneTitle: true, initialJob: boston,
+      detailTransition(job, { document, window, renderDetails }) {
+        if (job.id === sf.id && ["old About component", "rekeyed old About component"].includes(transition)) {
+          changeDetailHeader(document, job);
+          document.querySelector(".job-details-jobs-unified-top-card a[href*='gh_jid']").href = job.applyUrl;
+          if (transition === "rekeyed old About component") {
+            document.querySelector(".jobs-details [componentkey]").setAttribute("componentkey", sf.descriptionComponentKey);
+          }
+          return;
+        }
+        renderDetails(job.id === sf.id && transition === "wrong rendered ID" ? { ...job, id: "999" } : job);
+        if (job.id === sf.id && transition === "loading About section") {
+          const about = document.querySelector(".jobs-details [componentkey]");
+          about.setAttribute("aria-busy", "true");
+          window.setTimeout(() => about.removeAttribute("aria-busy"), 4_000);
+        }
+      } });
+    await h.advance(200_000);
+    const captured = h.captures.map(({ job }) => job.jobId);
+    if (shouldCapture) {
+      assert.deepEqual(captured, [boston.id, sf.id]);
+      assert.equal(h.captures[1].job.applyUrl, sf.applyUrl);
+      assert.equal(h.captures[1].job.description, h.captures[0].job.description);
+      assert.equal(h.messages.some(message => message.type === "KAI_TRACKER_DESCRIPTION"), false);
+      assert.match(h.notices.at(-1).text, /last results page/u);
+      if (transition === "loading About section") {
+        const selected = h.detailRenders.find(({ id }) => id === sf.id);
+        assert.ok(h.captures[1].time >= selected.time + 9_000, "the description loads before the full review");
+      }
+    } else {
+      assert.deepEqual(captured, [boston.id]);
+      assert.match(h.notices.at(-1).text, /could not be confirmed/u);
+    }
+  });
+}
+
 test("an unchanged previous description is never captured under a different job ID even after a new DOM render", async (t) => {
   const h = fixture(t, [[item(101, identicalBigId), item(102, { ...identicalBigId, company: "BIGID", title: "SENIOR SOFTWARE ENGINEER" }), item(103)]],
     { modern: true, standaloneTitle: true, dismissRemovesCard: true });
@@ -480,7 +531,7 @@ test("a public selector marker alone cannot authorize a different job's unchange
   await h.advance(300000);
   assert.deepEqual(h.captures.map(entry => entry.job.jobId), ["101"]);
   const report = h.messages.find(message => message.type === "KAI_TRACKER_NOT_SAVED");
-  assert.match(report.job.verificationReason, /previous job's description/u);
+  assert.match(report.job.verificationReason, /matches the previous posting's text/u);
   assert.doesNotMatch(report.job.verificationReason, /description did not (?:become ready|finish loading)/u);
 });
 
