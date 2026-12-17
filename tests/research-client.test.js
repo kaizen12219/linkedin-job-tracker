@@ -68,7 +68,12 @@ function harness({ stored = {}, saveError = null, failPostOnce = false, networkE
     }
     Object.assign(stored, clone(values));
   }, async remove(key) { delete stored[key]; } };
-  const alarms = { async create(name, options) { alarmCalls.push({ name, options: clone(options) }); }, async clear(name) { alarmCalls.push({ name, cleared: true }); } };
+  const scheduled = new Map();
+  const alarms = {
+    async get(name) { return scheduled.get(name); },
+    async create(name, options) { scheduled.set(name, clone(options)); alarmCalls.push({ name, options: clone(options) }); },
+    async clear(name) { scheduled.delete(name); alarmCalls.push({ name, cleared: true }); }
+  };
   const fetchImpl = async (url, options) => {
     calls.push({ url, options: { ...options, signal: undefined } });
     if (networkError) throw networkError;
@@ -113,6 +118,44 @@ function harness({ stored = {}, saveError = null, failPostOnce = false, networkE
 }
 
 const FILE_DESTINATION = "applicantally-file:00000000-0000-0000-0000-000000000001";
+
+test("new captures leave the existing research alarm scheduled", async () => {
+  const h = harness();
+  await h.client.start(job);
+  await h.client.start({ ...job, jobId: "124", sourceUrl: "https://www.linkedin.com/jobs/view/124" });
+  assert.equal(h.alarmCalls.filter(call => call.options?.periodInMinutes === 0.5).length, 1);
+});
+
+test("a full worker queue cannot starve saves for accepted jobs", async () => {
+  const starting = harness();
+  await starting.client.start(job);
+  const accepted = starting.stored.jobTrackerResearchV1[0];
+  const stored = clone(starting.stored);
+  const waiting = { ...accepted, state: "requesting", submittedToStandalone: false, requestId: crypto.randomUUID() };
+  stored.jobTrackerResearchV1.unshift(waiting, { ...waiting, requestId: crypto.randomUUID() });
+  const h = harness({ stored, postStatus: 429 });
+  await h.client.poll();
+  assert.equal(h.saves.length, 1);
+  assert.equal(h.stored.jobTrackerResearchV1.find(record => record.requestId === accepted.requestId).state, "saved");
+  assert.equal(h.stored.jobTrackerResearchV1.filter(record => record.state === "requesting" && !record.terminal).length, 2);
+  assert.equal(h.calls.filter(call => call.options.method === "POST").length, 1);
+});
+
+test("a full browser queue immediately checks for completed work", async () => {
+  const starting = harness();
+  await starting.client.start(job);
+  const accepted = starting.stored.jobTrackerResearchV1[0];
+  const stored = clone(starting.stored);
+  stored.jobTrackerResearchV1 = Array.from({ length: 100 }, (_, index) => ({
+    ...accepted, identity: String(index), requestId: crypto.randomUUID()
+  }));
+  const h = harness({ stored });
+  await assert.rejects(h.client.start(job), { code: "RESEARCH_QUEUE_FULL" });
+  assert.ok(h.stored.jobTrackerResearchV1.length === 100);
+  await h.client.poll();
+  assert.equal(h.stored.jobTrackerResearchV1.filter(record => !record.terminal).length, 0);
+});
+
 test("auth status is whitelisted and never polls, saves or changes research settings", async () => {
   const stored = { jobTrackerResearchModelV1: "chosen-model", jobTrackerResearchV1: [{ requestId: "existing-job", state: "researching" }] };
   const h = harness({ stored, authState: { state: "pending", expiresAt: "2026-10-23T15:00:00Z", authUrl: "private-url", account: { email: "private" }, accessToken: "private" } });

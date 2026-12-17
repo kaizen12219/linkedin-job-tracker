@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.12.9 — 2026-12-18
+
+- Keep the research polling schedule during new captures, process accepted jobs ahead of new submissions, and check for completed work when the browser queue fills.
+
 ## 0.12.8 — 2026-12-14
 
 - Confirm LinkedIn description loading from a newly mounted About section and the rendered posting ID, including listings with identical text. Describe unconfirmed matches without labeling the text stale.

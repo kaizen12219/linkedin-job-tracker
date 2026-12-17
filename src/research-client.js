@@ -7,6 +7,7 @@
   const EFFORT_KEY = "jobTrackerResearchEffortV1";
   const RECOVERY_HOST = "com.applicantally.job_research";
   const ALARM = "job-tracker-research";
+  const MAX_PENDING = 100;
   const MAX_AGE = 24 * 60 * 60 * 1000;
   const RECOVERY_PROBE_LIMIT = 3;
   const RECOVERY_PROBE_TIMEOUT = 2000;
@@ -61,13 +62,15 @@
     }
     async function persist(records) {
       await storage.set({ [STORAGE_KEY]: records });
-      if (records.some((record) => !record.terminal || record.saveClaim)) await alarms.create(ALARM, { periodInMinutes: 0.5 });
+      const active = records.some((record) => !record.terminal || record.saveClaim);
       // A worker may be repaired after the final active request has failed.
       // Keep a slow check only while recoverable history has an original
       // destination/client and is still inside its existing 24-hour lifetime.
-      else if (recoveryClientAvailable && records.some(record => recoveryEligible(record, recoveryDestination)))
-        await alarms.create(ALARM, { periodInMinutes: RECOVERY_PROBE_INTERVAL / 60_000 });
-      else await alarms.clear(ALARM);
+      const recoverable = recoveryClientAvailable && records.some(record => recoveryEligible(record, recoveryDestination));
+      if (!active && !recoverable) { await alarms.clear(ALARM); return; }
+      const periodInMinutes = active ? 0.5 : RECOVERY_PROBE_INTERVAL / 60_000;
+      // Creating an alarm with the same name replaces its next wakeup.
+      if ((await alarms.get?.(ALARM))?.periodInMinutes !== periodInMinutes) await alarms.create(ALARM, { periodInMinutes });
     }
     function write(records) {
       return stateSerial(async () => {
@@ -435,7 +438,7 @@
         const identity = JSON.stringify([sourceIdentity, job.company, job.title, job.description, state.sheetUrl, region ? "automatic" : profile, ...(region ? [region] : [])]);
         const existing = records.find((entry) => entry.identity === identity && !entry.terminal);
         if (existing) return { existing, result: { status: "researching", ...(existing.state === "requesting" ? { queued: true } : {}), requestId: existing.requestId, replayed: true, profile: existing.profile, profileRouting: existing.profileRouting } };
-        if (records.filter((entry) => !entry.terminal).length >= 100) throw new Error("Too many jobs are being researched. Wait for the current jobs to finish.");
+        if (records.filter((entry) => !entry.terminal).length >= MAX_PENDING) return { full: true };
         const record = { requestId: cryptoImpl.randomUUID(), identity, job: capturedJob, model: settings.selectedModel, reasoningEffort: settings.selectedReasoningEffort,
           profile: selection?.profile ?? (routing ? "" : profile), tabId, ...(collectionRunId ? { collectionRunId } : {}),
           ...(routing ? { profileRouting: routing } : {}), ...(selection ? { profileSelection: selection } : {}),
@@ -450,6 +453,10 @@
           profile: record.profile, profileRouting: record.profileRouting } };
       });
       if (clearing || generation !== recoveryGeneration) throw cancelled();
+      if (admitted.full) {
+        void poll().catch(() => {});
+        throw Object.assign(new Error("The job queue is full. The tracker is checking for completed research and pending saves. Try again when a slot frees up."), { code: "RESEARCH_QUEUE_FULL" });
+      }
       if (admitted.existing) return admitted.result;
       const busy = processingPending > 0;
       const processing = serial(() => submit(admitted.record.requestId, generation));
@@ -559,7 +566,9 @@
         const state = await sheetClient.getStatus();
         recoveryDestination = state.configured ? state.sheetUrl : null;
         const { responses: recoveredResponses, outage: recoveryOutage } = await reconcileStorageRecovery(records, state, recoveryAtStart);
-        for (const record of records.filter((entry) => !entry.terminal)) {
+        const pending = records.filter(entry => !entry.terminal);
+        let workerQueueFull = false;
+        for (const record of [...pending.filter(entry => entry.state !== "requesting"), ...pending.filter(entry => entry.state === "requesting")]) {
           if (recoveredResponses.has(record.requestId) && recoveryAtStart !== recoveryGeneration) {
             record.terminal = true; record.state = "cancelled";
             await notSaved(record, { stage: "queue", reason: "Pending research was cleared by the user." });
@@ -583,14 +592,17 @@
               : "The research request expired after 24 hours." });
             continue;
           }
-          let response;
+          let response, submitting = false;
           try {
             if (recoveredResponses.has(record.requestId)) response = recoveredResponses.get(record.requestId);
             else if (["acquiring", "writing"].includes(record.saveClaim?.phase) && record.saveResearch) response = record.saveResearch;
             else {
               if (recoveryOutage) throw recoveryOutage;
               if (record.state === "requesting") {
+                if (workerQueueFull) continue;
+                submitting = true;
                 freezeAcceptedSettings(record, await request("", submission(record)));
+                submitting = false;
                 record.submittedToStandalone = true;
                 record.state = "researching";
               }
@@ -601,6 +613,8 @@
             // The next alarm retries, retaining the original request IDs.
             if (error.retryableResearch) {
               await notSaved(record, { stage: "research", status: "pending", reason: error.message, error, willRetry: true });
+              // A rejected submission does not prevent reading accepted work.
+              if (submitting && error.status === 429) { workerQueueFull = true; continue; }
               break;
             }
             if (error.status === 404 && record.state === "researching" && !record.submittedToStandalone &&
