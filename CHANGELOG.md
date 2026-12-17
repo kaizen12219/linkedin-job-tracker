@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.12.10 — 2026-12-18
+
+- Give LinkedIn job descriptions up to three minutes to load and retain a full review period for late-loading descriptions during collection.
+
 ## 0.12.9 — 2026-12-18
 
 - Keep the research polling schedule during new captures, process accepted jobs ahead of new submissions, and check for completed work when the browser queue fills.

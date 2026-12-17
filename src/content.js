@@ -33,6 +33,7 @@
   const attemptedJobs = new Set();
   const pendingJobs = new Set();
   const DISMISS_SELECTOR = "button[aria-label^='Dismiss '], button[aria-label='Dismiss']";
+  const DETAILS_WAIT_MS = 180_000;
   const capturedJobs = new Set();
   let captureSelection = null;
   let manualCaptureVersion = 0;
@@ -218,7 +219,7 @@
       let previous;
       try { previous = readPreviousLinkedInJob(); } catch { /* Wait for readable details. */ }
       captureSelection = { record, version: manualCaptureVersion, previousJob: previous,
-        expiresAt: Date.now() + 90000, stableValue: "", stableAt: 0,
+        expiresAt: Date.now() + DETAILS_WAIT_MS, stableValue: "", stableAt: 0,
         failureReason: "The selected LinkedIn job details have not loaded yet." };
       awaitingCapture = true;
       scheduleCapture(0);
@@ -243,8 +244,9 @@
     if (!selection) return;
     if (Date.now() > selection.expiresAt) {
       captureSelection = null;
-      const reason = selection.descriptionPending ? "The selected LinkedIn job description did not finish loading within 90 seconds."
-        : `${selection.failureReason} Verification timed out after 90 seconds.`;
+      const seconds = DETAILS_WAIT_MS / 1000;
+      const reason = selection.descriptionPending ? `The selected LinkedIn job description did not finish loading within ${seconds} seconds.`
+        : `${selection.failureReason} Verification timed out after ${seconds} seconds.`;
       void reportNotSaved(selection.record, { code: "DETAILS_NOT_CONFIRMED", verificationReason: reason });
       clickDismissButton(selection.record);
       return;
@@ -794,6 +796,7 @@
     collectionResultsScroller = null; collectionColumnBounds = null;
     collectionId = state.id;
     collection = window.LinkedInJobCollector.create({
+      detailsWaitMs: DETAILS_WAIT_MS,
       searchKey: () => window.LinkedInJobCollector.searchKey(window.location.href),
       settleSearch: settleCollectionSearch,
       wait: waitForCollection,

@@ -450,7 +450,7 @@ test("a delayed capture acknowledgment cannot dismiss a card after Escape stops 
 
 test("a delayed failure report cannot dismiss a card after Escape stops collection", async (t) => {
   const h = fixture(t, [[item(1, { description: "" })]], { holdReport: true });
-  await h.advance(100000);
+  await h.advance(195000);
   assert.equal(h.messages.filter(message => message.type === "KAI_TRACKER_NOT_SAVED").length, 1);
   assert.deepEqual(h.dismissals, []);
   h.document.dispatchEvent(new h.window.KeyboardEvent("keydown", { key: "Escape" }));
@@ -462,14 +462,16 @@ test("a delayed failure report cannot dismiss a card after Escape stops collecti
 
 test("unreadable selected descriptions report bounded layout diagnostics and stop collection", async (t) => {
   const h = fixture(t, [[item(1, { description: "" }), item(2)]]);
-  await h.advance(180000);
+  await h.advance(100000);
+  assert.equal(h.messages.some(message => message.type === "KAI_TRACKER_NOT_SAVED"), false);
+  await h.advance(95000);
   const report = h.messages.find(message => message.type === "KAI_TRACKER_NOT_SAVED");
   assert.equal(report?.job.jobId, "1");
   assert.equal(report?.reasonCode, "DETAILS_NOT_CONFIRMED");
   assert.ok(report.job.descriptionDiagnostics.length <= 6000);
   const diagnostics = JSON.parse(report.job.descriptionDiagnostics);
   assert.equal(diagnostics.descriptionLength, 0);
-  assert.match(report.job.verificationReason, /description did not finish loading within 90 seconds/u);
+  assert.match(report.job.verificationReason, /description did not finish loading within 180 seconds/u);
   assert.ok(diagnostics.root);
   assert.equal(report.job.description, undefined);
   assert.deepEqual(h.captures.map(entry => entry.job.jobId), []);
@@ -494,7 +496,7 @@ test("hidden LinkedIn About skeletons use an exact public description and contin
 for (const wrong of [{ responseJobId: "777" }, { company: "Unrelated Company" }, { title: "Another Vacancy" },
   { sourceUrl: "https://www.linkedin.com/jobs/view/777/" }]) test(`public fallback cannot authorize mismatched ${Object.keys(wrong)[0]}`, async (t) => {
   const h = fixture(t, [[item(1, { description: "" }), item(2)]], { publicDescription: { description: "Build the software for the selected role.", ...wrong } });
-  await h.advance(180000);
+  await h.advance(195000);
   assert.deepEqual(h.captures.map(entry => entry.job.jobId), []);
   assert.equal(h.messages.filter(message => message.type === "KAI_TRACKER_DESCRIPTION").length, 2, "pre-write description attempts remain bounded");
   const report = h.messages.find(message => message.type === "KAI_TRACKER_NOT_SAVED");
@@ -568,7 +570,7 @@ test("losing a selected card never authorizes details for another job", async (t
   assert.equal(report.job.jobId, target.id);
   assert.equal(report.job.description, undefined);
   assert.match(report.job.verificationReason, /removed or recycled.*identifies another job/u);
-  assert.match(report.job.verificationReason, /timed out after 90 seconds/u);
+  assert.match(report.job.verificationReason, /timed out after 180 seconds/u);
   assert.doesNotMatch(report.job.verificationReason, /description did not (?:become ready|finish loading)/u);
 });
 
@@ -596,13 +598,13 @@ test("lazy descriptions below the viewport load when their selected About sectio
 });
 
 test("a description arriving near the readiness deadline still settles and receives a full review", async (t) => {
-  const h = fixture(t, [[item(1)]], { lazyDescriptionDelay: 85000 });
-  await h.advance(85000);
+  const h = fixture(t, [[item(1)]], { lazyDescriptionDelay: 175000 });
+  await h.advance(175000);
   assert.equal(h.captures.length, 0);
   assert.equal(h.messages.some(message => message.type === "KAI_TRACKER_NOT_SAVED"), false);
   await h.advance(100000);
   assert.deepEqual(h.captures.map(entry => entry.job.jobId), ["1"]);
-  assert.ok(h.captures[0].time >= h.detailReveals[0].time + 85000 + 5000);
+  assert.ok(h.captures[0].time >= h.detailReveals[0].time + 175000 + 5000);
   assert.equal(h.messages.some(message => message.type === "KAI_TRACKER_NOT_SAVED"), false);
 });
 

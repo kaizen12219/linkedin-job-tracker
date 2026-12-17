@@ -27,6 +27,10 @@
   }
   function create(adapter, { random = Math.random, now = () => Date.now(), schedule = setTimeout, unschedule = clearTimeout } = {}) {
     let current = null;
+    const detailsWaitMs = adapter.detailsWaitMs ?? 90_000;
+    const jobLimitMs = detailsWaitMs + 90_000;
+    const detailsWaitSeconds = detailsWaitMs / 1000;
+    const jobLimitSeconds = jobLimitMs / 1000;
     const actionDelay = () => Math.round(450 + random() * 800);
     const fingerprintFields = ["jobId", "jobIdSource", "company", "title", "description", "descriptionComponent", "applyUrl", "workplaceType", "isEasyApply",
       "applicationsAvailable", "applicationsClosed", "posterName", "descriptionEmails"];
@@ -138,7 +142,7 @@
     }
     async function details(run, record, previous, jobDeadline, diagnostics) {
       let stable = "", stableAt = 0, waitingReason = "";
-      const deadline = Math.min(now() + 90_000, jobDeadline);
+      const deadline = Math.min(now() + detailsWaitMs, jobDeadline);
       // Each poll rechecks the exact selected job, even after a late wake.
       while (check(run) && now() < deadline) {
         if (!await pause(run, Math.min(500, deadline - now()))) return null;
@@ -200,7 +204,7 @@
       if (!adapter.activeCard(record)) { await reportFailure(run, record, "CARD_UNAVAILABLE", "The attempted job card became unavailable before selection."); return; }
       let previous;
       try { previous = adapter.scrape(); } catch { /* A previous unreadable panel cannot stop the new selection. */ }
-      const jobDeadline = now() + 180_000;
+      const jobDeadline = now() + jobLimitMs;
       try { adapter.select(record); }
       catch (error) {
         if (await skipUnavailableBeforeSelection(run, record, error)) return;
@@ -233,7 +237,7 @@
         const reviewing = fingerprint(job);
         const delay = reviewDelay(job.description, random);
         if (now() + delay > jobDeadline) {
-          run.detailFailure = "The selected details did not leave enough time for a complete review within the 180-second job limit.";
+          run.detailFailure = `The selected details did not leave enough time for a complete review within the ${jobLimitSeconds}-second job limit.`;
           reviewLimitReached = true;
           break;
         }
@@ -268,10 +272,12 @@
       if (!check(run)) return;
       if (!ready) {
         run.state.counts.skipped++;
-        const limit = reviewLimitReached || now() >= jobDeadline ? " The 180-second verification and review limit was reached." : " Verification timed out after 90 seconds (90-second readiness window).";
+        const limit = reviewLimitReached || now() >= jobDeadline
+          ? ` The ${jobLimitSeconds}-second verification and review limit was reached.`
+          : ` Verification timed out after ${detailsWaitSeconds} seconds (${detailsWaitSeconds}-second readiness window).`;
         const failure = run.detailFailure === stabilityFailure && diagnostics.lastReviewFailure ? diagnostics.lastReviewFailure : run.detailFailure;
         const reason = failure === "The selected job's description is not readable yet." && !reviewLimitReached && now() < jobDeadline
-          ? "The selected job description did not finish loading within 90 seconds (90-second readiness window)."
+          ? `The selected job description did not finish loading within ${detailsWaitSeconds} seconds (${detailsWaitSeconds}-second readiness window).`
           : (failure || "The selected job details could not be verified.") + limit;
         await reportFailure(run, record, "DETAILS_NOT_CONFIRMED", reviewFailureReason(reason, diagnostics, reviewLimitReached || now() >= jobDeadline), reviewedJob);
         return;
