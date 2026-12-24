@@ -168,8 +168,9 @@
       catch { /* Reporting must not stop collection or retry a capture. */ }
     }
     async function reportFailure(run, record, code, reason, job) {
+      const shouldStop = adapter.stopOnFailure && !adapter.policySkipped?.(record);
       await notSaved(run, record, code, reason, job);
-      if (adapter.stopOnFailure && active(run) && !adapter.policySkipped?.(record)) {
+      if (shouldStop && active(run)) {
         throw new Error(`Stopped at ${record.company} — ${record.title}. ${reason}`);
       }
     }

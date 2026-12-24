@@ -293,9 +293,7 @@
   async function reportNotSaved(record, { code, job, verificationReason } = {}, runId) {
     const jobId = String(record?.captureId || "");
     if (!/^\d+$/u.test(jobId) || !record.company || !record.title) return;
-    const classification = sameJob(record) ? record.card.getAttribute("data-kai-flow-job-state") : null;
-    if (classification === "banned") code = "BANNED_COMPANY";
-    else if (classification === "duplicate") code = "DUPLICATE_COMPANY";
+    code = companySkipCode(record) || code;
     if (!["BANNED_COMPANY", "DUPLICATE_COMPANY", "DETAILS_NOT_CONFIRMED", "CARD_UNAVAILABLE", "ROLE_TITLE_EXCLUDED"].includes(code)) return;
     const verified = job && job.jobIdSource !== "query" && String(job.jobId) === jobId &&
       companyKey(job.company) === companyKey(record.company) && titlesMatch(job.title, record.title) && job.description?.trim();
@@ -451,6 +449,12 @@
 
   function setCardState(card, state) {
     card.setAttribute("data-kai-flow-job-state", state);
+  }
+  function companySkipCode(record) {
+    if (record.companySkipCode) return record.companySkipCode;
+    if (!sameJob(record)) return "";
+    const classification = record.card.getAttribute("data-kai-flow-job-state");
+    return classification === "banned" ? "BANNED_COMPANY" : classification === "duplicate" ? "DUPLICATE_COMPANY" : "";
   }
 
   async function collectionMessage(message) {
@@ -807,8 +811,7 @@
       descriptionIsCurrent: linkedInDescriptionIsCurrent,
       stopOnFailure: true,
       titleSkipReason: record => window.JobCapturePolicy.roleSkipReason({ title: record.title }),
-      policySkipped: record => alreadyHandledCard(record) || (sameJob(record) &&
-        ["banned", "duplicate"].includes(record.card.getAttribute("data-kai-flow-job-state"))),
+      policySkipped: record => alreadyHandledCard(record) || !!companySkipCode(record),
       async notSaved(record, outcome, runId) {
         if (outcome.code === "CARD_UNAVAILABLE" && alreadyHandledCard(record)) return;
         await reportNotSaved(record, { ...outcome, verificationReason: outcome.reason }, runId);
@@ -821,7 +824,12 @@
         if (!response?.ok) throw new Error(response?.error?.message || "Company checks are unavailable. Collection stopped.");
         const match = response.result?.companies?.find((item) => companyKey(item.company) === companyKey(record.company));
         if (!match) throw new Error("Company checks are incomplete. Collection stopped.");
-        if (match.banned || match.duplicate) { setCardState(record.card, match.banned ? "banned" : "duplicate"); return false; }
+        if (match.banned || match.duplicate) {
+          // Keep the decision on this attempt even if LinkedIn recycled its card.
+          record.companySkipCode = match.banned ? "BANNED_COMPANY" : "DUPLICATE_COMPANY";
+          if (sameJob(record)) setCardState(record.card, match.banned ? "banned" : "duplicate");
+          return false;
+        }
         return activeCollectionCard(record);
       },
       async top() { resultsScroller()?.scrollTo({ top: 0, behavior: "instant" }); },

@@ -760,6 +760,37 @@ test("collection reports attempted banned and duplicate cards with card identity
   assert.deepEqual(h.captures.map(({ job }) => job.jobId), ["1"]);
   assert.match(h.notices.at(-1).text, /last results page/);
 });
+test("a duplicate skip continues when its card is replaced while reporting", async t => {
+  const h = fixture(t, [[item(1, { company: "TaskVerse" }), item(2, { company: "TaskVerse", title: "Android Engineer" }), item(3)]],
+    { holdReport: true });
+  await h.advance(20_000);
+  const report = h.messages.find(message => message.type === "KAI_TRACKER_NOT_SAVED");
+  assert.equal(report?.reasonCode, "DUPLICATE_COMPANY");
+  const card = h.document.querySelector("[data-job-id='2']");
+  card.replaceWith(card.cloneNode(true));
+  h.releaseReport();
+  await h.advance(100_000);
+  assert.deepEqual(h.selections.map(({ id }) => id), ["1", "3"]);
+  assert.deepEqual(h.captures.map(({ job }) => job.jobId), ["1", "3"]);
+  assert.match(h.notices.at(-1).text, /last results page/u);
+});
+
+test("a confirmed duplicate remains a skip when its card disappears during the company check", async t => {
+  const h = fixture(t, [[item(1, { company: "TaskVerse" }), item(2, { company: "TaskVerse", title: "Android Engineer" }), item(3)]]);
+  const send = h.window.chrome.runtime.sendMessage;
+  h.window.chrome.runtime.sendMessage = async message => {
+    const response = await send(message);
+    if (message.type === "KAI_TRACKER_CLASSIFY_COMPANIES" && message.companies.length === 1 &&
+      response.result.companies[0]?.duplicate?.company === "TaskVerse") h.document.querySelector("[data-job-id='2']")?.remove();
+    return response;
+  };
+  await h.advance(100_000);
+  const report = h.messages.find(message => message.type === "KAI_TRACKER_NOT_SAVED" && message.job.jobId === "2");
+  assert.equal(report?.reasonCode, "DUPLICATE_COMPANY");
+  assert.deepEqual(h.captures.map(({ job }) => job.jobId), ["1", "3"]);
+  assert.match(h.notices.at(-1).text, /last results page/u);
+});
+
 test("classification alone and restored visited cards do not produce failure reports", async (t) => {
   const h = fixture(t, [[item(1, { company: "Blocked" })]], { restoredVisited: ["1"] });
   await h.advance(300_000);

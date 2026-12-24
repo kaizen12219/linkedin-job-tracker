@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.12.11 — 2026-12-25
+
+- Continue past duplicate or banned LinkedIn companies when their cards refresh during classification or reporting.
+
 ## 0.12.10 — 2026-12-18
 
 - Give LinkedIn job descriptions up to three minutes to load and retain a full review period for late-loading descriptions during collection.
