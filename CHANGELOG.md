@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.12.12 — 2026-12-25
+
+- Treat recommended sourcing targets as guidance when verifying years of experience. A separately stated required minimum still applies.
+
 ## 0.12.11 — 2026-12-25
 
 - Continue past duplicate or banned LinkedIn companies when their cards refresh during classification or reporting.

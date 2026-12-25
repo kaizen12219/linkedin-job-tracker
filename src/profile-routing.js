@@ -93,19 +93,36 @@
     "infrastructure-engineering", "data-engineering", "data-ai-engineering", "test-automation"]);
   const YEAR_WORDS = Object.freeze({ zero: 0, one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9, ten: 10, eleven: 11, twelve: 12, fifteen: 15, twenty: 20,
     null: 0, ein: 1, eins: 1, eine: 1, einen: 1, einem: 1, einer: 1, eines: 1, zwei: 2, drei: 3, vier: 4, fünf: 5, sechs: 6, sieben: 7, acht: 8, neun: 9, zehn: 10, elf: 11, zwölf: 12, fünfzehn: 15, zwanzig: 20 });
-  function quotedYears(evidence) {
+  function isSourcingTarget(description, start, end) {
+    const clauses = /[.!?;]\s+|[\r\n]+/u;
+    const before = description.slice(0, start).split(clauses).at(-1);
+    const [after, clarification = ""] = description.slice(end).split(clauses, 2);
+    if (/\btarget(?:ing)?\s*:?\s*(?:(?:is|of|at|about|around|roughly|approximately)\s+)*$/iu.test(before)) return true;
+    if (/(?:^|[,(])\s*(?:an?\s+)?(?:recommended\s+)?sourcing\s+target(?:\s+only)?\s*(?=$|[,)])/iu.test(after)) return true;
+    return /^(?:(?:this|that|it)\s+is\s+(?:an?\s+)?(?:recommended\s+)?sourcing\s+target\b|(?:this\s+is\s+)?not\s+(?:an?\s+)?(?:(?:client|employer)[- ]stated\s+)?(?:minimum|requirement)\b)/iu.test(clarification.trim());
+  }
+  function quotedYears(evidence, include = () => true) {
     const number = String.raw`(?:\d+(?:\.\d+)?|${Object.keys(YEAR_WORDS).join("|")})`;
     const parenthetical = String.raw`(?:\s*\(\s*\d+\s*\))?`;
     const pattern = new RegExp(String.raw`\b(${number})${parenthetical}(?:\s*[-–—�]\s*${number}${parenthetical}|\s+(?:to|bis(?:\s+zu)?|und)\s+${number}${parenthetical})?(?:\s*\+|\s+(?:plus|or\s+more|oder\s+mehr))?\s*(?:years?|yrs?|jahr(?:e[ns]?)?)\b`, "giu");
-    return [...text(evidence).matchAll(pattern)].map((match) => YEAR_WORDS[match[1].toLowerCase()] ?? Number(match[1]));
+    return [...text(evidence).matchAll(pattern)].filter(include).map((match) => YEAR_WORDS[match[1].toLowerCase()] ?? Number(match[1]));
   }
   function verifiedExperience(job, value) {
     if (!value || !Object.prototype.hasOwnProperty.call(value, "minimumYears")) return false;
     const years = value.minimumYears;
-    const evidence = text(value.evidence);
-    const quote = evidence.length >= 24 && evidence.length <= 2000 && text(job?.description).toLowerCase().includes(evidence.toLowerCase());
-    if (years !== null) return typeof years === "number" && Number.isFinite(years) && years >= 0 && years <= 50 && quote && quotedYears(evidence).includes(years);
-    return ["senior", "ordinary"].includes(value.scope) && quote;
+    const evidence = text(value.evidence).toLowerCase();
+    const description = text(job?.description).toLowerCase();
+    let offset = description.indexOf(evidence);
+    if (evidence.length < 24 || evidence.length > 2000 || offset < 0) return false;
+    if (years === null) return ["senior", "ordinary"].includes(value.scope);
+    if (typeof years !== "number" || !Number.isFinite(years) || years < 0 || years > 50) return false;
+    while (offset >= 0) {
+      // Check the captured context even if the quote omits a qualifier.
+      if (quotedYears(evidence, match => !isSourcingTarget(description, offset + match.index,
+        offset + match.index + match[0].length)).includes(years)) return true;
+      offset = description.indexOf(evidence, offset + evidence.length);
+    }
+    return false;
   }
   // Version 1 belongs only to captures already admitted with the former policy.
   // Never reinterpret an in-flight capture's frozen identity or routing snapshot.
@@ -196,7 +213,9 @@
       if (preferredSection || /\b(?:preferred|desired|nice[- ]to[- ]have|bonus)\b/iu.test(line)) continue;
       const nearby = lines.slice(index, index + 3).join(" ");
       if (/\b(?:degree|education)\b.{0,180}\b(?:in lieu|instead of|or equivalent|or\s+\d)|\bin lieu\b.{0,100}\b(?:degree|education)\b/iu.test(nearby)) continue;
+      const context = [line, text(lines[index + 1])].join("\n");
       for (const match of line.matchAll(pattern)) {
+        if (isSourcingTarget(context, match.index, match.index + match[0].length)) continue;
         const n = YEAR_WORDS[match[1].toLowerCase()] ?? Number(match[1]);
         if (Number.isFinite(n) && n >= 0 && n <= 50) minimum = Math.max(minimum ?? 0, n);
       }

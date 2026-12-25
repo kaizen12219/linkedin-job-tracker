@@ -324,6 +324,23 @@ test("an obvious overall minimum cannot be omitted or replaced with a smaller sp
   assert.equal(Routing.obviousOverallMinimum({ ...job, description: "7 years of related technical experience. College degree may be used in lieu of experience." }), null);
 });
 
+test("the Enexus sourcing target neither sets a floor nor validates a clipped years quote", () => {
+  const targetLine = "Experience: Target approximately 10–15+ years of relevant experience, with substantial recent hands-on Java and cloud development. This is a recommended sourcing target, not a client-stated minimum.";
+  const target = { ...job, title: "Java Architect with Telemetry & IOT exp (Remote)", description: `${duties}\n${targetLine}` };
+  const clipped = "10–15+ years of relevant experience";
+  for (const policy of [Routing, require("../research-worker/lib/profile-routing.cjs")]) {
+    assert.equal(policy.obviousOverallMinimum(target), null);
+    assert.equal(policy.verifiedExperience(target, { minimumYears: 10, scope: "senior", evidence: clipped }), false);
+    const selected = policy.choose(target, { version: policy.VERSION, policy: policy.POLICY, region: "us", asOf: AS_OF, candidates },
+      { minimumYears: null, scope: "senior", evidence: duties }, null, selection("jagjeet"));
+    assert.equal(selected.profile, "jagjeet");
+    const required = "At least 7 years of overall engineering experience is required.";
+    const mixed = { ...target, description: `${target.description} ${required}` };
+    assert.equal(policy.obviousOverallMinimum(mixed), 7);
+    assert.equal(policy.verifiedExperience(mixed, { minimumYears: 7, scope: "senior", evidence: required }), true);
+  }
+});
+
 test("full-time past-experience wording excludes internships without confusing the offered job type", () => {
   const evidence = "Requires 5 years of full-time overall engineering experience.";
   assert.throws(() => pick({ ...job, description: evidence }, { minimumYears: 5, scope: "ordinary", evidence }, "jagjeet"), /documented years/);
