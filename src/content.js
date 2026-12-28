@@ -687,13 +687,14 @@
   }
   function collectionStatus(message, state, finished = false) {
     const started = message === "Job collection started.";
+    const retrying = message.startsWith("Reopening details for ");
     const stopped = message === "Job collection stopped." || message.startsWith("Stopped —");
     // Reviewing, saving, scrolling and background pauses remain silent.
-    if (!finished && !started && !stopped) return;
+    if (!finished && !started && !retrying && !stopped) return;
     const key = `${state.id}:${message}`;
     if (key === collectionNoticeKey) return;
     collectionNoticeKey = key;
-    const tone = started || message === "Job collection stopped." || message.startsWith("Finished —") ? "info"
+    const tone = started || retrying || message === "Job collection stopped." || message.startsWith("Finished —") ? "info"
       : /took control|search changed|did not (?:finish loading|load)|covered|repeated an earlier page/iu.test(message) ? "warning" : "error";
     clearTimeout(collectionNoticeTimer);
     collectionNotice?.remove();
@@ -801,6 +802,7 @@
     collectionId = state.id;
     collection = window.LinkedInJobCollector.create({
       detailsWaitMs: DETAILS_WAIT_MS,
+      retryDetailsUntilReady: true,
       searchKey: () => window.LinkedInJobCollector.searchKey(window.location.href),
       settleSearch: settleCollectionSearch,
       wait: waitForCollection,
@@ -848,6 +850,18 @@
         try { target.click(); } finally { collectionSelecting = false; }
         // Keep the selected card intact while LinkedIn loads and we review
         // its description. Dismissing now can disrupt that pending load.
+      },
+      recoverDetails(record) {
+        if (!sameJob(record)) {
+          const matches = readableCards().filter(candidate => candidate.identity === record.identity);
+          if (matches.length !== 1) return false;
+          record.card = matches[0].card;
+        }
+        if (!activeCollectionCard(record)) return false;
+        record.card.scrollIntoView({ block: "center", behavior: "instant" });
+        if (!uncovered(record.card)) return false;
+        this.select(record);
+        return true;
       },
       scrape: readPreviousLinkedInJob,
       async capture(job, runId) {

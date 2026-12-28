@@ -207,6 +207,17 @@ function changeDetailHeader(document, job) {
   company.href = `/company/${job.id}/`; company.textContent = job.company;
 }
 
+function coverCardAfterSelection(harness, id) {
+  const hitTest = harness.document.elementFromPoint;
+  harness.document.elementFromPoint = (x, y) => {
+    const hit = hitTest(x, y);
+    const card = hit?.closest("[data-job-id], [componentkey^='job-card-component-ref-']");
+    if (harness.selections.some(selection => selection.id === id) &&
+      (card?.dataset.jobId === id || card?.getAttribute("componentkey") === `job-card-component-ref-${id}`)) return harness.document.body;
+    return hit;
+  };
+}
+
 const identicalBigId = { company: "BigID", title: "Senior Software Engineer", easy: true,
   description: "Design and build production data services, maintain automated tests, and improve service reliability. ".repeat(2) };
 
@@ -287,6 +298,7 @@ for (const changed of [{ company: 'Another employer' }, { title: 'Remote-Sr Fron
   const h = fixture(t, [[job, item(2)]], { detailTransition(current, context) {
     context.renderDetails(current.id === job.id ? { ...current, title: beaconDetailTitle, ...changed } : current);
   } });
+  coverCardAfterSelection(h, job.id);
   await h.advance(220000);
   assert.deepEqual(h.captures.map(capture => capture.job.jobId), []);
   const report = h.messages.find(message => message.type === 'KAI_TRACKER_NOT_SAVED' && message.job.jobId === job.id);
@@ -354,6 +366,7 @@ for (const [transition, shouldCapture] of [["different posting", true], ["shared
           window.setTimeout(() => about.removeAttribute("aria-busy"), 4_000);
         }
       } });
+    if (!shouldCapture) coverCardAfterSelection(h, sf.id);
     await h.advance(200_000);
     const captured = h.captures.map(({ job }) => job.jobId);
     if (shouldCapture) {
@@ -376,6 +389,7 @@ for (const [transition, shouldCapture] of [["different posting", true], ["shared
 test("an unchanged previous description is never captured under a different job ID even after a new DOM render", async (t) => {
   const h = fixture(t, [[item(101, identicalBigId), item(102, { ...identicalBigId, company: "BIGID", title: "SENIOR SOFTWARE ENGINEER" }), item(103)]],
     { modern: true, standaloneTitle: true, dismissRemovesCard: true });
+  coverCardAfterSelection(h, "102");
   await h.advance(300_000);
   assert.deepEqual(h.captures.map(entry => entry.job.jobId), ["101"]);
   assert.equal(h.captures[0].job.jobIdSource, "card");
@@ -390,6 +404,7 @@ test("a new LinkedIn header cannot authorize an identical description retained i
     if (job.id === "102") changeDetailHeader(context.document, job);
     else context.renderDetails(job);
   } });
+  coverCardAfterSelection(h, "102");
   await h.advance(300_000);
   assert.deepEqual(h.captures.map(entry => entry.job.jobId), ["101"]);
   const current = h.window.LinkedInJobScraper.scrape(h.document, h.window.location.href);
@@ -403,11 +418,41 @@ for (const changed of [{ company: "Different Employer" }, { title: "Different Va
   const h = fixture(t, [[item(101, identicalBigId), item(102, identicalBigId)]], { detailTransition(job, context) {
     context.renderDetails(job.id === "102" ? { ...job, ...changed } : job);
   } });
+  coverCardAfterSelection(h, "102");
   await h.advance(300_000);
   assert.deepEqual(h.captures.map(entry => entry.job.jobId), ["101"]);
   const current = h.window.LinkedInJobScraper.scrape(h.document, h.window.location.href);
   const report = h.messages.find(message => message.type === "KAI_TRACKER_NOT_SAVED");
   assert.equal(report?.job.jobId, "102"); assert.equal(report?.reasonCode, "DETAILS_NOT_CONFIRMED");
+});
+
+test("LinkedIn reopens the same card after consecutive load failures, then captures it once", async t => {
+  const crewlia = item(4504979117, { company: "Crewlia", title: "Governance, Risk and Compliance Engineer (Remote)" });
+  let opens = 0;
+  const h = fixture(t, [[crewlia, item(2)]], { modern: true, detailTransition(job, { renderDetails }) {
+    if (job.id === crewlia.id && ++opens < 3) {
+      renderDetails({ ...item(999), company: "Approach Venture", title: "GNC Engineer", description: "" });
+    } else renderDetails(job);
+  } });
+  await h.advance(400_000);
+  assert.deepEqual(h.selections.map(({ id }) => id), [crewlia.id, crewlia.id, crewlia.id, "2"]);
+  assert.deepEqual(h.captures.map(({ job }) => job.jobId), [crewlia.id, "2"]);
+  const loaded = h.detailRenders.find(({ id }) => id === crewlia.id);
+  assert.ok(h.captures[0].time >= loaded.time + 5000, "a late retry still gets its full review");
+  assert.equal(h.messages.some(message => message.type === "KAI_TRACKER_NOT_SAVED"), false);
+  assert.match(h.notices.at(-1).text, /last results page/u);
+});
+
+for (const interruption of ["Stop", "search change"]) test(`LinkedIn retries stop on ${interruption}`, async t => {
+  const h = fixture(t, [[item(1, { description: "" }), item(2)]]);
+  await h.advance(195_000);
+  assert.deepEqual(h.selections.map(({ id }) => id), ["1", "1"]);
+  if (interruption === "Stop") h.document.dispatchEvent(new h.window.KeyboardEvent("keydown", { key: "Escape" }));
+  else h.window.history.replaceState({}, "", "/jobs/search-results/?keywords=different");
+  await h.advance(400_000);
+  assert.deepEqual(h.selections.map(({ id }) => id), ["1", "1"]);
+  assert.equal(h.captures.length, 0);
+  assert.match(h.notices.at(-1).text, interruption === "Stop" ? /stopped/u : /search changed/u);
 });
 
 test("a slow LinkedIn body replacement must change, settle and receive a full review before capture", async (t) => {
@@ -450,6 +495,7 @@ test("a delayed capture acknowledgment cannot dismiss a card after Escape stops 
 
 test("a delayed failure report cannot dismiss a card after Escape stops collection", async (t) => {
   const h = fixture(t, [[item(1, { description: "" })]], { holdReport: true });
+  coverCardAfterSelection(h, "1");
   await h.advance(195000);
   assert.equal(h.messages.filter(message => message.type === "KAI_TRACKER_NOT_SAVED").length, 1);
   assert.deepEqual(h.dismissals, []);
@@ -460,8 +506,9 @@ test("a delayed failure report cannot dismiss a card after Escape stops collecti
   assert.match(h.notices.at(-1).text, /stopped/);
 });
 
-test("unreadable selected descriptions report bounded layout diagnostics and stop collection", async (t) => {
+test("unreadable selected descriptions report bounded diagnostics when the card can't reopen", async (t) => {
   const h = fixture(t, [[item(1, { description: "" }), item(2)]]);
+  coverCardAfterSelection(h, "1");
   await h.advance(100000);
   assert.equal(h.messages.some(message => message.type === "KAI_TRACKER_NOT_SAVED"), false);
   await h.advance(95000);
@@ -496,6 +543,7 @@ test("hidden LinkedIn About skeletons use an exact public description and contin
 for (const wrong of [{ responseJobId: "777" }, { company: "Unrelated Company" }, { title: "Another Vacancy" },
   { sourceUrl: "https://www.linkedin.com/jobs/view/777/" }]) test(`public fallback cannot authorize mismatched ${Object.keys(wrong)[0]}`, async (t) => {
   const h = fixture(t, [[item(1, { description: "" }), item(2)]], { publicDescription: { description: "Build the software for the selected role.", ...wrong } });
+  coverCardAfterSelection(h, "1");
   await h.advance(195000);
   assert.deepEqual(h.captures.map(entry => entry.job.jobId), []);
   assert.equal(h.messages.filter(message => message.type === "KAI_TRACKER_DESCRIPTION").length, 2, "pre-write description attempts remain bounded");
@@ -525,6 +573,7 @@ test("an independently verified public job may legitimately share the previous j
 
 test("a public selector marker alone cannot authorize a different job's unchanged body", async (t) => {
   const h = fixture(t, [[item(101, identicalBigId), item(102, identicalBigId), item(103)]]);
+  coverCardAfterSelection(h, "102");
   const original = h.window.LinkedInJobScraper;
   h.window.LinkedInJobScraper = { ...original, scrape(...args) {
     const job = original.scrape(...args);

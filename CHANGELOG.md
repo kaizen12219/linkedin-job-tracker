@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.12.13 — 2026-12-28
+
+- Reopen the same LinkedIn listing after a details-loading timeout. Each retry gives the posting a fresh load and review window while the card can be safely reopened.
+
 ## 0.12.12 — 2026-12-25
 
 - Treat recommended sourcing targets as guidance when verifying years of experience. A separately stated required minimum still applies.

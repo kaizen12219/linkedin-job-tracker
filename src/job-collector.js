@@ -205,7 +205,7 @@
       if (!adapter.activeCard(record)) { await reportFailure(run, record, "CARD_UNAVAILABLE", "The attempted job card became unavailable before selection."); return; }
       let previous;
       try { previous = adapter.scrape(); } catch { /* A previous unreadable panel cannot stop the new selection. */ }
-      const jobDeadline = now() + jobLimitMs;
+      let jobDeadline = now() + jobLimitMs;
       try { adapter.select(record); }
       catch (error) {
         if (await skipUnavailableBeforeSelection(run, record, error)) return;
@@ -218,13 +218,21 @@
       while (check(run) && now() < jobDeadline) {
         job = await details(run, record, previous, jobDeadline, diagnostics);
         if (!job) {
-          // Recovery is bounded and only happens before any capture attempt.
-          if (check(run) && now() < jobDeadline && !recovered && typeof adapter.recoverDetails === "function") {
+          // Reopen only before any capture attempt. LinkedIn can give every
+          // retry a fresh load and review window for the same posting.
+          const repeatRecovery = adapter.retryDetailsUntilReady === true;
+          if (check(run) && typeof adapter.recoverDetails === "function" &&
+            (repeatRecovery || (!recovered && now() < jobDeadline))) {
+            if (repeatRecovery && !await pause(run, actionDelay())) return;
             recovered = true;
             adapter.status(`Reopening details for ${record.company}…`, run.state);
             try {
               const reopened = await adapter.recoverDetails(record);
-              if (reopened !== false) continue;
+              if (reopened !== false) {
+                if (repeatRecovery) jobDeadline = now() + jobLimitMs;
+                if (adapter.settleSearch && !await pause(run, 0)) return;
+                continue;
+              }
             } catch (error) {
               run.state.counts.skipped++;
               await notSaved(run, record, "DETAILS_NOT_CONFIRMED", reviewFailureReason(`${run.detailFailure} Reopening failed: ${error.message}`,
